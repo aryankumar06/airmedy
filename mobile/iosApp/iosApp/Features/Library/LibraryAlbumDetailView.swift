@@ -24,7 +24,7 @@ struct LibraryAlbumDetailView: View {
                                                moreOptionsLabel: "album_track_row_more_options",
                                                showsAlbum: false, fallbackArtworkURL: album.artworkURL,
                                                menu: $trackMenu) { track, index in
-                            LibraryAlbumTrackLabel(track: track, index: index)
+                            LibraryAlbumTrackLabel(track: track, index: index, fallbackArtworkURL: album.artworkURL)
                         }
                         if let copyright = album.copyright {
                             Text(copyright)
@@ -59,13 +59,20 @@ private struct LibraryAlbumTrackLabel: View {
 
     let track: LibraryDetailTrack
     let index: Int
+    var fallbackArtworkURL: URL?
 
     var body: some View {
+        let artworkURL = track.artworkURL ?? fallbackArtworkURL
         HStack(spacing: 12) {
             Text(track.displayNumber(at: index), format: .number.grouping(.never))
                 .monospacedDigit()
                 .foregroundStyle(colors.textMuted)
                 .frame(minWidth: 26, alignment: .leading)
+            if let artworkURL {
+                ArtworkCard(url: artworkURL, maxPixelSize: 120, cornerRadius: 7, placeholderSize: 16)
+                    .frame(width: 40, height: 40)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title).font(.body.weight(.semibold)).foregroundStyle(colors.textMain)
                 Text(track.artists).font(.subheadline).foregroundStyle(colors.textMuted)

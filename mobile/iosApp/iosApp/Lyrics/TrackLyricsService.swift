@@ -111,6 +111,14 @@ extension IOSLibrarySyncStore: LyricsLibrary {
             INNER JOIN sync_plans p ON p.planId = d.planId
             WHERE p.active = 1 AND d.kind = 'lyric' AND d.documentKey = ? LIMIT 1
             """, .text(trackID)).first?["rawJson"]?.string.flatMap(Self.desktopLyric)
+        let local = desktop == nil ? try database.query("""
+            SELECT content, source, format FROM local_lyrics WHERE trackId = ? LIMIT 1
+            """, .text(trackID)).first.flatMap { row -> Lyric? in
+            guard let content = row["content"]?.string else { return nil }
+            return Lyric(content: content, source: row["source"]?.string ?? "embedded",
+                         format: row["format"]?.string.flatMap { IosLyricsPlugins.shared.format(name: $0) },
+                         credit: "")
+        } : nil
         let provider = try database.query("SELECT content, source, format, credit FROM provider_lyrics WHERE trackId = ? LIMIT 1",
                                           .text(trackID)).first.flatMap { row -> Lyric? in
             guard let content = row["content"]?.string else { return nil }
@@ -118,14 +126,13 @@ extension IOSLibrarySyncStore: LyricsLibrary {
                          format: row["format"]?.string.flatMap { IosLyricsPlugins.shared.format(name: $0) },
                          credit: row["credit"]?.string ?? "")
         }
-        return StoredLyrics(desktop: desktop, provider: provider)
+        return StoredLyrics(desktop: desktop ?? local, provider: provider)
     }
 
     func lyricsQuery(trackID: String) throws -> LyricsPluginQuery? {
         guard let row = try database.query("""
-            SELECT t.title, t.artists, t.album, t.rawJson FROM sync_tracks t
-            INNER JOIN sync_plans p ON p.planId = t.planId
-            WHERE p.active = 1 AND t.trackId = ? LIMIT 1
+            SELECT t.title, t.artists, t.album, t.rawJson FROM active_library_tracks t
+            WHERE t.trackId = ? LIMIT 1
             """, .text(trackID)).first else { return nil }
         let metadata = row["rawJson"]?.string.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
         return Self.lyricsQuery(title: row["title"]?.string ?? "", artists: row["artists"]?.string ?? "",
@@ -147,10 +154,7 @@ extension IOSLibrarySyncStore: LyricsLibrary {
     }
 
     private func isActiveTrack(_ trackID: String) throws -> Bool {
-        try database.query("""
-            SELECT 1 AS present FROM sync_tracks t INNER JOIN sync_plans p ON p.planId = t.planId
-            WHERE p.active = 1 AND t.trackId = ? LIMIT 1
-            """, .text(trackID)).first != nil
+        try database.query("SELECT 1 AS present FROM active_library_tracks WHERE trackId = ? LIMIT 1", .text(trackID)).first != nil
     }
 
     /// A synced desktop lyric document (`content`, `source`, `format`, `meta.credit`). An empty or

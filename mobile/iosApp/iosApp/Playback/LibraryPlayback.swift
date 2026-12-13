@@ -91,21 +91,29 @@ protocol PlaybackLibrary: Sendable {
 extension IOSLibrarySyncStore: PlaybackLibrary {
     private static let trackColumns = """
         SELECT t.trackId, t.title, t.artists, t.album, t.albumId, t.trackNumber, t.rawJson,
-            audio.relativePath AS audioPath,
-            COALESCE(artwork.relativePath, legacy.relativePath) AS artworkPath,
+            t.isLocal, t.sourceId, t.relativePath, t.audioPath, t.artworkPath,
             analysis.rawJson AS analysisJson
-        FROM sync_tracks t
-        INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-        LEFT JOIN sync_assets audio ON audio.planId = t.planId AND audio.assetId = ('audio:' || t.trackId)
-        LEFT JOIN sync_assets artwork ON artwork.planId = t.planId AND artwork.assetId = ('artwork:' || t.artworkKey)
-        LEFT JOIN sync_assets legacy ON legacy.planId = t.planId AND legacy.assetId = t.artworkKey
-        LEFT JOIN sync_documents analysis ON analysis.planId = t.planId AND analysis.kind = 'analysis'
+        FROM active_library_tracks t
+        LEFT JOIN sync_documents analysis ON t.isLocal = 0 AND analysis.planId = t.planId AND analysis.kind = 'analysis'
             AND analysis.documentKey = t.trackId
         """
 
+    private func resolveAudioURL(row: SQLiteDatabase.Row) -> URL? {
+        if row["isLocal"]?.int == 1 {
+            guard let sourceID = row["sourceId"]?.string, let relativePath = row["relativePath"]?.string,
+                  let url = localTrackURLResolver(sourceID, relativePath),
+                  FileManager.default.fileExists(atPath: url.path) else {
+                return nil
+            }
+            return url
+        }
+        guard let audioPath = cachedPath(row["audioPath"]?.string) else { return nil }
+        return filesDirectory.appendingPathComponent(audioPath)
+    }
+
     func playbackItem(trackID: String) throws -> PlaybackItem? {
         guard let row = try database.query("\(Self.trackColumns) WHERE t.trackId = ? LIMIT 1", .text(trackID)).first,
-              let audioPath = cachedPath(row["audioPath"]?.string) else {
+              let audioURL = resolveAudioURL(row: row) else {
             Log.playback.notice("Track \(trackID, privacy: .public) is not playable from the active library")
             return nil
         }
@@ -123,18 +131,17 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
             albumArtist: albumArtist,
             albumID: row["albumId"]?.string ?? "",
             lastFmTrack: Self.lastFmTrack(trackID: trackID, row: row, document: document, albumArtist: albumArtist),
-            audioURL: filesDirectory.appendingPathComponent(audioPath),
+            audioURL: audioURL,
             artworkURL: cachedPath(row["artworkPath"]?.string).map { filesDirectory.appendingPathComponent($0) },
             durationHint: playbackDouble(document?["duration"]) ?? 0,
             loudness: loudness(row["analysisJson"]?.string),
             audioQuality: quality?.tier == .lossy ? nil : quality)
     }
 
-    /// Last.fm metadata for any track in the active snapshot, downloaded or not.
+    /// Last.fm metadata for any track in the active library.
     @concurrent func lastFmTrack(trackID: String) async throws -> LastFmTrack? {
         guard let row = try database.query("""
-            SELECT t.title, t.artists, t.album, t.trackNumber, t.rawJson FROM sync_tracks t
-            INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
+            SELECT t.title, t.artists, t.album, t.trackNumber, t.rawJson FROM active_library_tracks t
             WHERE t.trackId = ? LIMIT 1
             """, .text(trackID)).first else { return nil }
         let document = playbackJSONObject(row["rawJson"]?.string)
@@ -161,13 +168,11 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
         var available = Set<String>()
         for batch in Self.batches(of: Array(Set(trackIDs))) {
             let rows = try database.query("""
-                SELECT t.trackId, audio.relativePath AS audioPath FROM sync_tracks t
-                INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-                INNER JOIN sync_assets audio ON audio.planId = t.planId AND audio.assetId = ('audio:' || t.trackId)
+                SELECT t.trackId, t.isLocal, t.sourceId, t.relativePath, t.audioPath FROM active_library_tracks t
                 WHERE t.trackId IN (\(Self.placeholders(batch.count)))
                 """, arguments: batch.map(SQLiteValue.text))
             for row in rows {
-                if let id = row["trackId"]?.string, cachedPath(row["audioPath"]?.string) != nil { available.insert(id) }
+                if let id = row["trackId"]?.string, resolveAudioURL(row: row) != nil { available.insert(id) }
             }
         }
         return available
@@ -281,6 +286,7 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
                     UPDATE sync_tracks SET playCount = playCount + 1
                     WHERE trackId = ? AND planId IN (SELECT planId FROM sync_plans WHERE active = 1)
                     """, .text(write.trackId))
+                try database.execute("UPDATE local_tracks SET playCount = playCount + 1 WHERE trackId = ?", .text(write.trackId))
             default:
                 break
             }

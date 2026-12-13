@@ -5,6 +5,7 @@ import SwiftUI
 enum SettingsRoute: String, Hashable, Identifiable {
     case appearance
     case sync
+    case localLibrary
     case playback
     case songTransition
     case volumeNormalization
@@ -20,6 +21,7 @@ enum SettingsRoute: String, Hashable, Identifiable {
         switch self {
         case .appearance: "settings_appearance"
         case .sync: "settings_sync"
+        case .localLibrary: "settings_local_library"
         case .playback: "settings_playback"
         case .songTransition: "song_transition_title"
         case .volumeNormalization: "playback_volume_normalization"
@@ -36,6 +38,7 @@ enum SettingsRoute: String, Hashable, Identifiable {
         switch self {
         case .appearance: AppearanceSettingsView()
         case .sync: SyncSettingsView()
+        case .localLibrary: LocalLibrarySettingsView()
         case .playback: PlaybackSettingsView()
         case .songTransition: SongTransitionSettingsView()
         case .volumeNormalization: VolumeNormalizationSettingsView()

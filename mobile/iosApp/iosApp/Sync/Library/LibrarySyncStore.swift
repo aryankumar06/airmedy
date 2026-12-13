@@ -12,11 +12,19 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     let filesDirectory: URL
     let database: SQLiteDatabase
 
-    static let schemaVersion = 7
+    static let schemaVersion = 8
     static let assetsDirectory = "library-sync/assets"
+    static let localArtworkDirectory = "local-artwork"
+    static let documentsSourceID = "documents"
+    static let localTrackPrefix = "local:"
+    let localTrackURLResolver: @Sendable (_ sourceID: String, _ relativePath: String) -> URL?
 
-    init(filesDirectory: URL) throws {
+    init(filesDirectory: URL,
+         localTrackURLResolver: @escaping @Sendable (_ sourceID: String, _ relativePath: String) -> URL? = { sourceID, relativePath in
+             LocalSourceAccessRegistry.shared.resolveURL(sourceID: sourceID, relativePath: relativePath)
+         }) throws {
         self.filesDirectory = filesDirectory
+        self.localTrackURLResolver = localTrackURLResolver
         try FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
         database = try SQLiteDatabase(url: filesDirectory.appendingPathComponent("library-sync.sqlite"))
         super.init()
@@ -138,9 +146,13 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
             for table in ["sync_assets", "sync_tracks", "sync_playlists", "sync_documents", "sync_plans"] {
                 try database.execute("DELETE FROM \(table) WHERE planId != ?", .text(planId))
             }
-            // Provider lyrics follow their track out of the library, as on Android.
-            try database.execute("DELETE FROM provider_lyrics WHERE trackId NOT IN (SELECT trackId FROM sync_tracks WHERE planId = ?)",
-                                 .text(planId))
+            // Provider lyrics follow their track out of the library, as on Android, while preserving local tracks.
+            try database.execute("""
+                DELETE FROM provider_lyrics WHERE trackId NOT IN (
+                    SELECT trackId FROM sync_tracks WHERE planId = ?
+                    UNION SELECT trackId FROM local_tracks
+                )
+                """, .text(planId))
             return (stale, active)
         }
         stale.filter { !active.contains($0) }.forEach(removeFile)
@@ -166,14 +178,14 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     func listeningSnapshot(reconciliationId: String, sinceMs: Int64) async throws -> ListeningSyncSnapshot {
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
         let span = "startedAt > 0 AND endedAt >= startedAt AND endedAt <= ?"
-        let sessions = try database.query("SELECT * FROM listening_sessions WHERE endedAt >= ? AND \(span)",
+        let sessions = try database.query("SELECT * FROM listening_sessions WHERE trackId NOT LIKE 'local:%' AND endedAt >= ? AND \(span)",
                                           .integer(sinceMs), .integer(nowMs)).compactMap { row -> ListeningSession? in
             guard let id = row["id"]?.string, let source = row["sourceDeviceId"]?.string, let track = row["trackId"]?.string else { return nil }
             return ListeningSession(id: id, sourceDeviceId: source, trackId: track, startedAt: row["startedAt"]?.int64 ?? 0,
                                     endedAt: row["endedAt"]?.int64 ?? 0, listenedSeconds: Int32(row["listenedSeconds"]?.int ?? 0),
                                     qualifiedPlay: row["qualifiedPlay"]?.int == 1)
         }
-        let attempts = try database.query("SELECT * FROM playback_attempts WHERE endedAt >= ? AND endReason IS NOT NULL AND \(span)",
+        let attempts = try database.query("SELECT * FROM playback_attempts WHERE trackId NOT LIKE 'local:%' AND endedAt >= ? AND endReason IS NOT NULL AND \(span)",
                                           .integer(sinceMs), .integer(nowMs)).compactMap { row -> PlaybackAttempt? in
             guard let id = row["id"]?.string, let source = row["sourceDeviceId"]?.string, let track = row["trackId"]?.string else { return nil }
             return PlaybackAttempt(id: id, sourceDeviceId: source, trackId: track, startedAt: row["startedAt"]?.int64 ?? 0,
@@ -181,7 +193,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                                    listenedSeconds: Int32(row["listenedSeconds"]?.int ?? 0),
                                    endReason: endReason(row["endReason"]?.string))
         }
-        let dailyTracks = try database.query("SELECT * FROM daily_track_listening_stats").compactMap { row -> DailyTrackListeningStat? in
+        let dailyTracks = try database.query("SELECT * FROM daily_track_listening_stats WHERE trackId NOT LIKE 'local:%'").compactMap { row -> DailyTrackListeningStat? in
             guard let source = row["sourceDeviceId"]?.string, let date = row["localDate"]?.string, let track = row["trackId"]?.string else { return nil }
             return DailyTrackListeningStat(sourceDeviceId: source, localDate: date, trackId: track,
                                            listenedSeconds: Int32(row["listenedSeconds"]?.int ?? 0),
@@ -243,15 +255,11 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
 
     static let detailTrackColumns = """
         t.trackId, t.title, t.artists, t.albumId, t.rawJson,
-        COALESCE(artwork.relativePath, legacy.relativePath) AS artworkPath
+        t.artworkPath AS artworkPath
         """
 
     static let activeDetailTrackSource = """
-        FROM sync_tracks t
-        INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-        LEFT JOIN sync_assets artwork ON artwork.planId = t.planId
-            AND artwork.assetId = ('artwork:' || t.artworkKey)
-        LEFT JOIN sync_assets legacy ON legacy.planId = t.planId AND legacy.assetId = t.artworkKey
+        FROM active_library_tracks t
         """
 
     @concurrent func recentlyAddedTracks() async throws -> [LibraryDetailTrack] {
@@ -318,8 +326,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     @concurrent func trackMenuContext(trackID: String) async throws -> (track: LibraryDetailTrack, isFavorite: Bool)? {
         let row = try database.query("""
             SELECT t.title, t.artists, t.albumId, t.rawJson, favorite.trackId IS NOT NULL AS isFavorite
-            FROM sync_tracks t
-            INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
+            FROM active_library_tracks t
             LEFT JOIN favorite_tracks favorite ON favorite.trackId = t.trackId
             WHERE t.trackId = ? LIMIT 1
             """, .text(trackID)).first
@@ -336,10 +343,10 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     @concurrent func libraryEntities(_ kind: LibraryEntityKind, id: String? = nil) async throws -> [LibraryEntity] {
         let rows = try database.query("""
             WITH metadata AS (
-                SELECT t.planId, t.trackId, t.syncOrder, t.createdAt, entry.key AS position,
+                SELECT t.planId, t.isLocal, t.trackId, t.syncOrder, t.createdAt, t.artworkPath AS trackArtworkPath,
+                    entry.key AS position,
                     CASE WHEN entry.type = 'object' THEN entry.value END AS entity
-                FROM sync_tracks t
-                INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
+                FROM active_library_tracks t
                 JOIN json_each(CASE WHEN json_valid(t.rawJson) THEN t.rawJson END, ?1) entry
             ), entities AS (
                 SELECT *, COALESCE(NULLIF(trim(entity ->> 'artwork_key'), ''),
@@ -348,14 +355,18 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                     NULLIF(trim(entity ->> 'artwork_key_online'), '')) AS artworkKey
                 FROM metadata WHERE entity IS NOT NULL AND (?2 IS NULL OR trim(entity ->> 'id') = ?2)
             )
-            SELECT e.trackId, e.createdAt, e.entity, artwork.relativePath AS artworkPath,
-                legacy.relativePath AS legacyArtworkPath
+            SELECT e.trackId, e.createdAt, e.entity,
+                CASE WHEN e.isLocal = 1 THEN COALESCE(
+                    CASE WHEN e.artworkKey IS NOT NULL THEN 'local-artwork/' || e.artworkKey END,
+                    e.trackArtworkPath
+                ) ELSE artwork.relativePath END AS artworkPath,
+                CASE WHEN e.isLocal = 1 THEN NULL ELSE legacy.relativePath END AS legacyArtworkPath
             FROM entities e
-            LEFT JOIN sync_assets artwork ON artwork.planId = e.planId
+            LEFT JOIN sync_assets artwork ON e.isLocal = 0 AND artwork.planId = e.planId
                 AND artwork.assetId = ('artwork:' || e.artworkKey) AND artwork.kind = 'artwork'
-            LEFT JOIN sync_assets legacy ON legacy.planId = e.planId
+            LEFT JOIN sync_assets legacy ON e.isLocal = 0 AND legacy.planId = e.planId
                 AND legacy.assetId = e.artworkKey AND legacy.kind = 'artwork'
-            ORDER BY e.syncOrder, e.trackId, e.position
+            ORDER BY e.isLocal, e.syncOrder, e.trackId, e.position
             """, .text(kind.metadataPath), SQLiteValue(id))
 
         var entities: [String: LibraryEntity] = [:]
@@ -387,12 +398,8 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                                    includeSearchMetadata: Bool = false) async throws -> [LibraryTrack] {
         try database.query("""
             SELECT t.trackId, t.title, t.artists, t.album, t.albumId, t.playCount, t.createdAt, t.discNumber, t.trackNumber, t.rawJson,
-                COALESCE(artwork.relativePath, legacy.relativePath) AS artworkPath
-            FROM sync_tracks t
-            INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-            LEFT JOIN sync_assets artwork ON artwork.planId = t.planId
-                AND artwork.assetId = ('artwork:' || t.artworkKey)
-            LEFT JOIN sync_assets legacy ON legacy.planId = t.planId AND legacy.assetId = t.artworkKey
+                t.artworkPath AS artworkPath
+            FROM active_library_tracks t
             WHERE ?1 IS NULL OR EXISTS (
                 SELECT 1 FROM json_each(CASE WHEN json_valid(t.rawJson) THEN t.rawJson END, ?2) entry
                 WHERE CASE WHEN entry.type = 'object' THEN trim(entry.value ->> 'id') END = ?1
@@ -452,22 +459,26 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                                    entity: (kind: LibraryEntityKind, id: String)? = nil) async throws -> [LibraryAlbum] {
         let rows = try database.query("""
             SELECT t.albumId, t.trackId, t.title, t.artists, t.createdAt, t.discNumber, t.trackNumber, t.rawJson,
-                artwork.relativePath AS artworkPath, legacy.relativePath AS legacyArtworkPath
-            FROM sync_tracks t
-            INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-            LEFT JOIN sync_assets artwork ON artwork.planId = t.planId
+                t.artworkPath AS trackArtworkPath,
+                CASE WHEN t.isLocal = 1 THEN COALESCE(
+                    CASE WHEN json_extract(t.rawJson, '$.album.artwork_key') IS NOT NULL
+                        THEN 'local-artwork/' || json_extract(t.rawJson, '$.album.artwork_key') END,
+                    t.artworkPath
+                ) ELSE artwork.relativePath END AS artworkPath,
+                CASE WHEN t.isLocal = 1 THEN NULL ELSE legacy.relativePath END AS legacyArtworkPath
+            FROM active_library_tracks t
+            LEFT JOIN sync_assets artwork ON t.isLocal = 0 AND artwork.planId = t.planId
                 AND artwork.assetId = ('artwork:' || json_extract(t.rawJson, '$.album.artwork_key'))
-            LEFT JOIN sync_assets legacy ON legacy.planId = t.planId
+            LEFT JOIN sync_assets legacy ON t.isLocal = 0 AND legacy.planId = t.planId
                 AND legacy.assetId = json_extract(t.rawJson, '$.album.artwork_key')
             WHERE t.albumId <> '' AND (?1 IS NULL OR t.albumId = ?1)
                 AND (?2 IS NULL OR t.albumId IN (
-                    SELECT member.albumId FROM sync_tracks member
-                    INNER JOIN sync_plans active ON active.planId = member.planId AND active.active = 1
+                    SELECT member.albumId FROM active_library_tracks member
                     JOIN json_each(CASE WHEN json_valid(member.rawJson) THEN member.rawJson END, ?3) entry
                     WHERE member.albumId <> ''
                         AND CASE WHEN entry.type = 'object' THEN trim(entry.value ->> 'id') END = ?2
                 ))
-            ORDER BY t.syncOrder, t.trackId
+            ORDER BY t.isLocal, t.syncOrder, t.trackId
             """, SQLiteValue(albumID), SQLiteValue(entity?.id), SQLiteValue(entity?.kind.metadataPath))
         var albums: [String: AlbumProjection] = [:]
         for (offset, row) in rows.enumerated() {
@@ -477,9 +488,13 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
             let metadata = row["rawJson"]?.string.flatMap(jsonObject) ?? [:]
             let disc = row["discNumber"]?.int ?? 0
             let number = row["trackNumber"]?.int ?? 0
+            let trackArtworkPath = cachedPath(row["trackArtworkPath"]?.string)
+                ?? cachedPath(row["artworkPath"]?.string)
+                ?? cachedPath(row["legacyArtworkPath"]?.string)
             let track = LibraryDetailTrack(id: trackID, title: title, artists: artists, number: number,
                                            duration: max(0, jsonInt(metadata["duration"])),
                                            lyricsArtist: Self.lyricsArtist(artists, metadata: metadata),
+                                           artworkURL: trackArtworkPath.map { filesDirectory.appendingPathComponent($0) },
                                            links: trackLinks(row: row, metadata: metadata))
             var album = albums.removeValue(forKey: albumID) ?? AlbumProjection()
             album.tracks.append((track, disc > 0 ? disc : .max, number > 0 ? number : .max, offset))
@@ -565,12 +580,8 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
             let tracks = try database.query("""
                 SELECT t.trackId, t.title, t.artists, t.albumId, t.rawJson,
                     favorite.trackId IS NOT NULL AS isFavorite,
-                    artwork.relativePath AS artworkPath, legacy.relativePath AS legacyArtworkPath
-                FROM sync_tracks t
-                INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-                LEFT JOIN sync_assets artwork ON artwork.planId = t.planId
-                    AND artwork.assetId = ('artwork:' || t.artworkKey)
-                LEFT JOIN sync_assets legacy ON legacy.planId = t.planId AND legacy.assetId = t.artworkKey
+                    t.artworkPath AS artworkPath, NULL AS legacyArtworkPath
+                FROM active_library_tracks t
                 LEFT JOIN favorite_tracks favorite ON favorite.trackId = t.trackId
                 WHERE isFavorite = 1 OR t.trackId IN (SELECT trackId FROM playlist_edits WHERE isMember = 1) OR t.trackId IN (
                     SELECT member.value
@@ -579,7 +590,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                     JOIN json_each(s.trackIdsJson) member
                     WHERE s.playlistId <> ?
                 )
-                ORDER BY t.syncOrder, t.trackId
+                ORDER BY t.isLocal, t.syncOrder, t.trackId
                 """, .text(LibraryPlaylist.favoritesID))
             let edits = try database.query("""
                 SELECT playlistId, trackId, isMember, operation, previousTrackId, nextTrackId FROM playlist_edits
@@ -646,12 +657,8 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     @concurrent func libraryTrackInfo(trackID: String) async throws -> LibraryTrackInfo? {
         let rows = try database.query("""
             SELECT t.title, t.artists, t.album, t.discNumber, t.trackNumber, t.playCount, t.rawJson,
-                COALESCE(artwork.relativePath, legacy.relativePath) AS artworkPath
-            FROM sync_tracks t
-            INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-            LEFT JOIN sync_assets artwork ON artwork.planId = t.planId
-                AND artwork.assetId = ('artwork:' || t.artworkKey)
-            LEFT JOIN sync_assets legacy ON legacy.planId = t.planId AND legacy.assetId = t.artworkKey
+                t.artworkPath AS artworkPath
+            FROM active_library_tracks t
             WHERE t.trackId = ? LIMIT 1
             """, .text(trackID))
         guard let row = rows.first, let title = row["title"]?.string else { return nil }
@@ -700,11 +707,9 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
         })
     }
 
-    /// Track IDs in the active library snapshot.
+    /// Track IDs in the active library (desktop sync + local device files).
     func activeTrackCount() throws -> Int {
-        try database.query("""
-            SELECT COUNT(*) AS count FROM sync_tracks t INNER JOIN sync_plans p ON p.planId = t.planId WHERE p.active = 1
-            """).first?["count"]?.int ?? 0
+        try database.query("SELECT COUNT(*) AS count FROM active_library_tracks").first?["count"]?.int ?? 0
     }
 
     /// Analysis coverage of the active snapshot. The snapshot's `library_analysis_enabled` flag is
@@ -724,18 +729,55 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                                        totalTracks: counts?["total"]?.int ?? 0)
     }
 
-    /// Removes the mirror and its files, as when the user unpairs.
+    /// Removes the synced desktop mirror and its files when unpairing, preserving local iPhone music.
+    func clearSyncedMirror() throws {
+        let owned = try database.transaction {
+            let owned = try database.query("""
+                SELECT relativePath FROM sync_assets WHERE relativePath IS NOT NULL
+                UNION ALL SELECT artworkPath FROM local_playlists
+                    WHERE artworkPath IS NOT NULL AND playlistId NOT IN (
+                        SELECT DISTINCT playlistId FROM playlist_edits WHERE trackId LIKE 'local:%' AND isMember = 1
+                    )
+                UNION ALL SELECT artworkPath FROM playlist_edits
+                    WHERE artworkPath IS NOT NULL AND (trackId IS NULL OR trackId NOT LIKE 'local:%')
+                """)
+                .compactMap { $0["relativePath"]?.string }
+            for table in ["sync_assets", "sync_tracks", "sync_playlists", "sync_documents", "sync_plans"] {
+                try database.execute("DELETE FROM \(table)")
+            }
+            try database.execute("DELETE FROM provider_lyrics WHERE trackId NOT IN (SELECT trackId FROM local_tracks)")
+            try database.execute("DELETE FROM listening_sessions WHERE trackId NOT LIKE 'local:%'")
+            try database.execute("DELETE FROM playback_attempts WHERE trackId NOT LIKE 'local:%'")
+            try database.execute("DELETE FROM daily_track_listening_stats WHERE trackId NOT LIKE 'local:%'")
+            try database.execute("""
+                DELETE FROM playlist_edits WHERE (trackId IS NULL OR trackId NOT LIKE 'local:%')
+                    AND playlistId NOT IN (
+                        SELECT DISTINCT playlistId FROM playlist_edits WHERE trackId LIKE 'local:%' AND isMember = 1
+                    )
+                """)
+            try database.execute("""
+                DELETE FROM local_playlists WHERE playlistId NOT IN (
+                    SELECT DISTINCT playlistId FROM playlist_edits WHERE trackId LIKE 'local:%' AND isMember = 1
+                )
+                """)
+            return owned
+        }
+        owned.forEach(removeFile)
+    }
+
+    /// Removes the entire store and all owned files.
     func clearAll() throws {
         let owned = try database.transaction {
             let owned = try database.query("""
                 SELECT relativePath FROM sync_assets WHERE relativePath IS NOT NULL
                 UNION ALL SELECT artworkPath FROM local_playlists WHERE artworkPath IS NOT NULL
                 UNION ALL SELECT artworkPath FROM playlist_edits WHERE artworkPath IS NOT NULL
+                UNION ALL SELECT artworkPath FROM local_tracks WHERE artworkPath IS NOT NULL
                 """)
                 .compactMap { $0["relativePath"]?.string }
             for table in ["sync_assets", "sync_tracks", "sync_playlists", "sync_documents", "sync_plans", "listening_sessions",
                           "playback_attempts", "daily_track_listening_stats", "daily_playback_attempt_stats", "provider_lyrics",
-                          "local_playlists", "playlist_edits"] {
+                          "local_playlists", "playlist_edits", "local_tracks", "local_lyrics", "local_sources"] {
                 try database.execute("DELETE FROM \(table)")
             }
             return owned
@@ -885,10 +927,48 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                 CREATE INDEX IF NOT EXISTS playlist_edits_membership ON playlist_edits(playlistId, trackId, updatedAt)
                 WHERE trackId IS NOT NULL
                 """)
+            try database.execute("""
+                CREATE TABLE IF NOT EXISTS local_sources(sourceId TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL,
+                    displayName TEXT NOT NULL, bookmarkData BLOB NOT NULL, addedAt INTEGER NOT NULL)
+                """)
+            try database.execute("""
+                CREATE TABLE IF NOT EXISTS local_tracks(trackId TEXT NOT NULL PRIMARY KEY, sourceId TEXT NOT NULL,
+                    relativePath TEXT NOT NULL, fileSize INTEGER NOT NULL, modifiedAtMs INTEGER NOT NULL,
+                    title TEXT NOT NULL, artists TEXT NOT NULL, album TEXT NOT NULL, albumId TEXT NOT NULL,
+                    artworkKey TEXT, artworkPath TEXT, playCount INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL,
+                    discNumber INTEGER NOT NULL, trackNumber INTEGER NOT NULL, syncOrder INTEGER NOT NULL,
+                    rawJson TEXT NOT NULL, UNIQUE(sourceId, relativePath))
+                """)
+            try database.execute("""
+                CREATE TABLE IF NOT EXISTS local_lyrics(trackId TEXT NOT NULL PRIMARY KEY, content TEXT NOT NULL,
+                    source TEXT NOT NULL, format TEXT)
+                """)
+            try database.execute("DROP VIEW IF EXISTS active_library_tracks")
+            try database.execute("""
+                CREATE VIEW active_library_tracks AS
+                SELECT t.planId AS planId, t.trackId AS trackId, t.title AS title, t.artists AS artists,
+                    t.album AS album, t.albumId AS albumId, t.artworkKey AS artworkKey, t.playCount AS playCount,
+                    t.createdAt AS createdAt, t.discNumber AS discNumber, t.trackNumber AS trackNumber,
+                    t.syncOrder AS syncOrder, t.rawJson AS rawJson, NULL AS sourceId, NULL AS relativePath,
+                    COALESCE(artwork.relativePath, legacy.relativePath) AS artworkPath,
+                    audio.relativePath AS audioPath, 0 AS isLocal
+                FROM sync_tracks t
+                INNER JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
+                LEFT JOIN sync_assets artwork ON artwork.planId = t.planId AND artwork.assetId = ('artwork:' || t.artworkKey)
+                LEFT JOIN sync_assets legacy ON legacy.planId = t.planId AND legacy.assetId = t.artworkKey
+                LEFT JOIN sync_assets audio ON audio.planId = t.planId AND audio.assetId = ('audio:' || t.trackId)
+                UNION ALL
+                SELECT '__local__' AS planId, lt.trackId AS trackId, lt.title AS title, lt.artists AS artists,
+                    lt.album AS album, lt.albumId AS albumId, lt.artworkKey AS artworkKey, lt.playCount AS playCount,
+                    lt.createdAt AS createdAt, lt.discNumber AS discNumber, lt.trackNumber AS trackNumber,
+                    lt.syncOrder AS syncOrder, lt.rawJson AS rawJson, lt.sourceId AS sourceId,
+                    lt.relativePath AS relativePath, lt.artworkPath AS artworkPath, NULL AS audioPath, 1 AS isLocal
+                FROM local_tracks lt
+                """)
             try database.execute("DROP VIEW IF EXISTS favorite_tracks")
             try database.execute("""
                 CREATE VIEW favorite_tracks AS
-                SELECT t.trackId FROM sync_tracks t JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
+                SELECT t.trackId FROM active_library_tracks t
                 WHERE COALESCE(
                     (SELECT isMember FROM playlist_edits WHERE playlistId = 'favorites' AND trackId = t.trackId
                      ORDER BY updatedAt DESC LIMIT 1),

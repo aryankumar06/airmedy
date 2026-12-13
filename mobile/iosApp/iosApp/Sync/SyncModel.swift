@@ -43,7 +43,7 @@ final class SyncModel {
     @ObservationIgnored private let bindings: ObservablePairingBindingStore
     @ObservationIgnored private let pairing: MobilePairingUseCase
     @ObservationIgnored private let discovery: TrustedDesktopDiscovery
-    @ObservationIgnored private let store: IOSLibrarySyncStore?
+    @ObservationIgnored let store: IOSLibrarySyncStore?
     /// Set by the composition root; called after an individual Favorites toggle commits.
     @ObservationIgnored var onFavoriteToggled: (@MainActor (String, Bool) -> Void)?
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
@@ -145,13 +145,17 @@ final class SyncModel {
 
     func clearFailure() { failure = nil }
 
+    func notifyLibraryChanged() {
+        libraryRevision += 1
+    }
+
     func unpair() {
         guard !librarySync.isRunning else { return }
         Task {
             syncTask?.cancel()
             reconciliationTask?.cancel()
             stopAwaitingPlan()
-            try? store?.clearAll()
+            try? store?.clearSyncedMirror()
             libraryRevision += 1
             try? await pairing.unpair()
             desktop = nil

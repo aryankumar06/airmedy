@@ -3,8 +3,8 @@ import UIKit
 
 struct FullScreenPlayerArtwork: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var artwork = LocalArtworkImageState()
-    @State private var hasResolvedArtwork = false
+    @State private var artwork: LocalArtworkImageState
+    @State private var hasResolvedArtwork: Bool
     @State private var entryArtwork: (transitionID: Int, image: CGImage)?
 
     let url: URL?
@@ -13,6 +13,31 @@ struct FullScreenPlayerArtwork: View {
     let isEntering: Bool
     let transition: PlaybackSnapshot.ArtworkTransition?
     let onResolved: (URL) -> Void
+
+    init(
+        url: URL?,
+        compact: Bool,
+        blendArtwork: Bool,
+        isEntering: Bool,
+        transition: PlaybackSnapshot.ArtworkTransition?,
+        onResolved: @escaping (URL) -> Void
+    ) {
+        self.url = url
+        self.compact = compact
+        self.blendArtwork = blendArtwork
+        self.isEntering = isEntering
+        self.transition = transition
+        self.onResolved = onResolved
+        var initialState = LocalArtworkImageState()
+        if let url, let cached = LocalArtworkThumbnailCache.shared.image(at: url, maxPixelSize: 1024) {
+            initialState.resolve(cached, for: url)
+            _artwork = State(initialValue: initialState)
+            _hasResolvedArtwork = State(initialValue: true)
+        } else {
+            _artwork = State(initialValue: initialState)
+            _hasResolvedArtwork = State(initialValue: url == nil)
+        }
+    }
 
     var body: some View {
         let allowsBlend = blendArtwork && !reduceMotion

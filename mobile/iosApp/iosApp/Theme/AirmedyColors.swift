@@ -32,6 +32,7 @@ struct AirmedyColors: Equatable, Sendable {
         // These samples come from Display P3 screenshots of iOS Settings.
         static let appearance = Color(hex: 0x6258F0, in: .displayP3)
         static let sync = Color(hex: 0x3B87F4, in: .displayP3)
+        static let localLibrary = Color(hex: 0xF59E0B, in: .displayP3)
         static let playback = Color(hex: 0xEA465B, in: .displayP3)
         static let integration = Color(hex: 0x67C669, in: .displayP3)
         static let about = Color(hex: 0x939498, in: .displayP3)

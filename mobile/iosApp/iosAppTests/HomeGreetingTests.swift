@@ -12,5 +12,7 @@ final class HomeGreetingTests: XCTestCase {
         XCTAssertEqual(HomeView.greetingTitle(hour: 17).key, "home_greeting_evening")
         XCTAssertEqual(HomeView.greetingTitle(hour: 20).key, "home_greeting_evening")
         XCTAssertEqual(HomeView.greetingTitle(hour: 21).key, "home_greeting_night")
+        XCTAssertEqual(HomeView.greetingText(hour: 18, name: "  "), String(localized: "home_greeting_evening"))
+        XCTAssertEqual(HomeView.greetingText(hour: 18, name: "Aryan"), "\(String(localized: "home_greeting_evening")) Aryan")
     }
 }

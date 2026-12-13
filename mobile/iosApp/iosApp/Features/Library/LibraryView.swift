@@ -5,9 +5,13 @@ import UIKit
 struct LibraryView: View {
     @Environment(\.airmedyColors) private var colors
     @Environment(SyncModel.self) private var syncModel: SyncModel?
+    @Environment(LocalLibraryManager.self) private var localLibrary: LocalLibraryManager?
     @State private var favoriteTrackIDs: Set<String> = []
     @State private var trackMenu = LibraryTrackMenuState()
     @State private var recentTracks: [LibraryDetailTrack] = []
+    @State private var isFolderPickerPresented = false
+    @State private var isFilePickerPresented = false
+    @State private var showLocalSettings = false
 
     var body: some View {
         ScrollView {
@@ -27,6 +31,49 @@ struct LibraryView: View {
         }
         .background(colors.background)
         .rootTabHeader(.library)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        isFolderPickerPresented = true
+                    } label: {
+                        Label("local_library_add_folder", systemImage: "folder.badge.plus")
+                    }
+                    Button {
+                        isFilePickerPresented = true
+                    } label: {
+                        Label("local_library_import_files", systemImage: "doc.badge.plus")
+                    }
+                    Button {
+                        localLibrary?.rescan()
+                    } label: {
+                        Label(
+                            localLibrary?.isScanning == true ? "local_library_scanning" : "local_library_rescan",
+                            systemImage: "arrow.clockwise"
+                        )
+                    }
+                    .disabled(localLibrary?.isScanning == true)
+                    Divider()
+                    Button {
+                        showLocalSettings = true
+                    } label: {
+                        Label("local_library_manage", systemImage: "folder")
+                    }
+                } label: {
+                    if localLibrary?.isScanning == true {
+                        ProgressView()
+                    } else {
+                        Label("local_library_add_folder", systemImage: "plus")
+                    }
+                }
+                .tint(colors.textMain)
+                .foregroundStyle(colors.textMain)
+                .accessibilityIdentifier("library.localMenu")
+            }
+        }
+        .navigationDestination(isPresented: $showLocalSettings) {
+            LocalLibrarySettingsView()
+        }
         .navigationDestination(for: LibraryRoute.self) { route in
             switch route {
             case .artists: LibraryEntitiesView(kind: .artists)
@@ -45,6 +92,11 @@ struct LibraryView: View {
             }
         }
         .modifier(LibraryTrackMenuPresentation(menu: $trackMenu))
+        .localLibraryImporters(
+            isFolderPickerPresented: $isFolderPickerPresented,
+            isFilePickerPresented: $isFilePickerPresented,
+            localLibrary: localLibrary
+        )
         .environment(\.libraryFavoriteTrackIDs, favoriteTrackIDs)
         .task(id: [syncModel?.libraryRevision, syncModel?.playlistRevision]) {
             do {
