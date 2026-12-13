@@ -12,7 +12,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     let filesDirectory: URL
     let database: SQLiteDatabase
 
-    static let schemaVersion = 8
+    static let schemaVersion = 9
     static let assetsDirectory = "library-sync/assets"
     static let localArtworkDirectory = "local-artwork"
     static let documentsSourceID = "documents"
@@ -935,10 +935,18 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                 CREATE TABLE IF NOT EXISTS local_tracks(trackId TEXT NOT NULL PRIMARY KEY, sourceId TEXT NOT NULL,
                     relativePath TEXT NOT NULL, fileSize INTEGER NOT NULL, modifiedAtMs INTEGER NOT NULL,
                     title TEXT NOT NULL, artists TEXT NOT NULL, album TEXT NOT NULL, albumId TEXT NOT NULL,
-                    artworkKey TEXT, artworkPath TEXT, playCount INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL,
+                    artworkKey TEXT, artworkPath TEXT, artworkSource TEXT, artworkLookupQuery TEXT,
+                    playCount INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL,
                     discNumber INTEGER NOT NULL, trackNumber INTEGER NOT NULL, syncOrder INTEGER NOT NULL,
                     rawJson TEXT NOT NULL, UNIQUE(sourceId, relativePath))
                 """)
+            let localTrackColumns = Set(try database.query("PRAGMA table_info(local_tracks)").compactMap { $0["name"]?.string })
+            if !localTrackColumns.contains("artworkSource") {
+                try database.execute("ALTER TABLE local_tracks ADD COLUMN artworkSource TEXT")
+            }
+            if !localTrackColumns.contains("artworkLookupQuery") {
+                try database.execute("ALTER TABLE local_tracks ADD COLUMN artworkLookupQuery TEXT")
+            }
             try database.execute("""
                 CREATE TABLE IF NOT EXISTS local_lyrics(trackId TEXT NOT NULL PRIMARY KEY, content TEXT NOT NULL,
                     source TEXT NOT NULL, format TEXT)

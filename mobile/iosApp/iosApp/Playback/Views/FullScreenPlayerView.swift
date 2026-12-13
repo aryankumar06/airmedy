@@ -251,6 +251,11 @@ struct FullScreenPlayerView: View {
         .accessibilityIdentifier("fullScreenPlayer")
         .accessibilityAction(.escape) { dismiss() }
         .modifier(LibraryTrackMenuPresentation(menu: $trackMenu))
+        .onChange(of: trackID) { previous, current in
+            if previous != nil, current == nil {
+                dismiss()
+            }
+        }
         .task(id: PlayerTrackContextRequest(trackID: trackID, libraryRevision: syncModel?.libraryRevision,
                                             playlistRevision: syncModel?.playlistRevision)) {
             guard let trackID, let syncModel else {

@@ -155,7 +155,7 @@ struct LibrarySearchSnap: ScrollTargetBehavior {
     }
 }
 
-private struct LibraryIndex: View {
+struct LibraryIndex: View {
     let entries: [LibraryIndexEntry]
     let jump: (String) -> Void
     @Environment(\.airmedyColors) private var colors

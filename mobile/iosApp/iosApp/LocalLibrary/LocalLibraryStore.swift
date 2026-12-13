@@ -103,29 +103,21 @@ extension IOSLibrarySyncStore {
         var writtenArtworkPaths: [String] = []
         do {
             for track in upserts {
-                if let artworkKey = track.artworkKey, let data = track.artworkData {
-                    let relative = "\(Self.localArtworkDirectory)/\(artworkKey)"
-                    let destination = filesDirectory.appendingPathComponent(relative)
-                    if !FileManager.default.fileExists(atPath: destination.path) {
-                        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try data.write(to: destination, options: .atomic)
-                        var excluded = destination
-                        var values = URLResourceValues()
-                        values.isExcludedFromBackup = true
-                        try? excluded.setResourceValues(values)
-                        writtenArtworkPaths.append(relative)
-                    }
+                if let artworkKey = track.artworkKey, let data = track.artworkData,
+                   let written = try writeLocalArtworkFile(data, key: artworkKey) {
+                    writtenArtworkPaths.append(written)
                 }
             }
 
             let (removedCount, orphanArtwork) = try database.transaction { () -> (Int, [String]) in
                 for (index, track) in upserts.enumerated() {
                     let artworkPath = track.artworkKey.map { "\(Self.localArtworkDirectory)/\($0)" }
+                    let artworkSource = track.artworkKey != nil ? "embedded" : nil
                     try database.execute("""
                         INSERT INTO local_tracks(trackId, sourceId, relativePath, fileSize, modifiedAtMs,
-                            title, artists, album, albumId, artworkKey, artworkPath, playCount, createdAt,
-                            discNumber, trackNumber, syncOrder, rawJson)
-                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                            title, artists, album, albumId, artworkKey, artworkPath, artworkSource, artworkLookupQuery,
+                            playCount, createdAt, discNumber, trackNumber, syncOrder, rawJson)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?)
                         ON CONFLICT(trackId) DO UPDATE SET
                             sourceId = excluded.sourceId,
                             relativePath = excluded.relativePath,
@@ -135,8 +127,31 @@ extension IOSLibrarySyncStore {
                             artists = excluded.artists,
                             album = excluded.album,
                             albumId = excluded.albumId,
-                            artworkKey = excluded.artworkKey,
-                            artworkPath = excluded.artworkPath,
+                            artworkKey = CASE
+                                WHEN local_tracks.artworkSource = 'custom' AND local_tracks.artworkPath IS NOT NULL THEN local_tracks.artworkKey
+                                WHEN excluded.artworkKey IS NOT NULL THEN excluded.artworkKey
+                                WHEN local_tracks.artworkSource = 'fetched' AND local_tracks.artworkPath IS NOT NULL THEN local_tracks.artworkKey
+                                ELSE NULL
+                            END,
+                            artworkPath = CASE
+                                WHEN local_tracks.artworkSource = 'custom' AND local_tracks.artworkPath IS NOT NULL THEN local_tracks.artworkPath
+                                WHEN excluded.artworkPath IS NOT NULL THEN excluded.artworkPath
+                                WHEN local_tracks.artworkSource = 'fetched' AND local_tracks.artworkPath IS NOT NULL THEN local_tracks.artworkPath
+                                ELSE NULL
+                            END,
+                            artworkSource = CASE
+                                WHEN local_tracks.artworkSource = 'custom' AND local_tracks.artworkPath IS NOT NULL THEN 'custom'
+                                WHEN excluded.artworkKey IS NOT NULL THEN 'embedded'
+                                WHEN local_tracks.artworkSource = 'fetched' AND local_tracks.artworkPath IS NOT NULL THEN 'fetched'
+                                WHEN local_tracks.title = excluded.title AND local_tracks.artists = excluded.artists THEN local_tracks.artworkSource
+                                ELSE NULL
+                            END,
+                            artworkLookupQuery = CASE
+                                WHEN local_tracks.artworkSource IN ('custom', 'fetched') AND local_tracks.artworkPath IS NOT NULL THEN local_tracks.artworkLookupQuery
+                                WHEN excluded.artworkKey IS NOT NULL THEN NULL
+                                WHEN local_tracks.title = excluded.title AND local_tracks.artists = excluded.artists THEN local_tracks.artworkLookupQuery
+                                ELSE NULL
+                            END,
                             discNumber = excluded.discNumber,
                             trackNumber = excluded.trackNumber,
                             rawJson = excluded.rawJson
@@ -144,7 +159,7 @@ extension IOSLibrarySyncStore {
                         .text(track.trackID), .text(track.sourceID), .text(track.relativePath),
                         .integer(track.fileSize), .integer(track.modifiedAtMs),
                         .text(track.title), .text(track.artists), .text(track.album), .text(track.albumID),
-                        SQLiteValue(track.artworkKey), SQLiteValue(artworkPath),
+                        SQLiteValue(track.artworkKey), SQLiteValue(artworkPath), SQLiteValue(artworkSource),
                         .text(track.createdAt), SQLiteValue(track.discNumber), SQLiteValue(track.trackNumber),
                         SQLiteValue(index), .text(track.rawJSON))
 
@@ -185,6 +200,130 @@ extension IOSLibrarySyncStore {
             writtenArtworkPaths.forEach(removeFile)
             throw error
         }
+    }
+
+    func localTrackLocations(for trackIDs: [String]) throws -> [(trackID: String, sourceID: String, relativePath: String)] {
+        guard !trackIDs.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: trackIDs.count).joined(separator: ", ")
+        let bindings = trackIDs.map { SQLiteValue.text($0) }
+        return try database.query(
+            "SELECT trackId, sourceId, relativePath FROM local_tracks WHERE trackId IN (\(placeholders))",
+            arguments: bindings
+        ).compactMap { row in
+            guard let trackID = row["trackId"]?.string,
+                  let sourceID = row["sourceId"]?.string,
+                  let relativePath = row["relativePath"]?.string else { return nil }
+            return (trackID, sourceID, relativePath)
+        }
+    }
+
+    @discardableResult
+    func deleteLocalTracks(trackIDs: [String]) throws -> Int {
+        guard !trackIDs.isEmpty else { return 0 }
+        let (removedCount, orphanArtwork) = try database.transaction { () -> (Int, [String]) in
+            var removed = 0
+            for trackID in trackIDs {
+                try database.execute("DELETE FROM local_lyrics WHERE trackId = ?", .text(trackID))
+                try database.execute("DELETE FROM playlist_edits WHERE trackId = ?", .text(trackID))
+                let deleted = try database.query("DELETE FROM local_tracks WHERE trackId = ? RETURNING trackId", .text(trackID))
+                removed += deleted.count
+            }
+            if removed > 0 {
+                try database.execute("DELETE FROM provider_lyrics WHERE trackId NOT IN (SELECT trackId FROM active_library_tracks)")
+            }
+            return (removed, try unreferencedLocalArtworkPaths())
+        }
+        orphanArtwork.forEach(removeFile)
+        return removedCount
+    }
+
+    func localTrackTitleAndArtists(for trackID: String) throws -> (title: String, artists: String)? {
+        guard let row = try database.query(
+            "SELECT title, artists FROM local_tracks WHERE trackId = ?",
+            .text(trackID)
+        ).first, let title = row["title"]?.string else { return nil }
+        return (title, row["artists"]?.string ?? "")
+    }
+
+    func tracksNeedingArtworkLookup(limit: Int = 50) throws -> [(trackID: String, title: String, artists: String, lookupQuery: String)] {
+        let rows = try database.query("""
+            SELECT trackId, title, artists, artworkLookupQuery
+            FROM local_tracks
+            WHERE artworkPath IS NULL
+              AND COALESCE(artworkSource, '') != 'custom'
+              AND title != ''
+              AND title != 'Unknown song'
+            ORDER BY syncOrder, createdAt DESC
+            """)
+        var pending: [(trackID: String, title: String, artists: String, lookupQuery: String)] = []
+        for row in rows {
+            guard let trackID = row["trackId"]?.string,
+                  let title = row["title"]?.string else { continue }
+            let artists = row["artists"]?.string ?? ""
+            let lookupKey = LocalArtworkLookup.lookupKey(title: title, artists: artists)
+            if row["artworkLookupQuery"]?.string == lookupKey { continue }
+            pending.append((trackID, title, artists, lookupKey))
+            if pending.count >= max(1, limit) { break }
+        }
+        return pending
+    }
+
+    @discardableResult
+    func saveLocalTrackArtwork(trackID: String, data: Data?, source: String, lookupQuery: String?) throws -> Bool {
+        var writtenPath: String?
+        let artworkKey: String?
+        let artworkPath: String?
+
+        if let data, !data.isEmpty {
+            artworkKey = data.sha256Hex
+            let relative = "\(Self.localArtworkDirectory)/\(artworkKey!)"
+            writtenPath = try writeLocalArtworkFile(data, key: artworkKey!)
+            artworkPath = relative
+        } else {
+            artworkKey = nil
+            artworkPath = nil
+        }
+
+        do {
+            let (updated, orphanArtwork) = try database.transaction { () -> (Bool, [String]) in
+                let changed: [SQLiteDatabase.Row]
+                if artworkPath == nil, source == "missed" {
+                    changed = try database.query("""
+                        UPDATE local_tracks
+                        SET artworkSource = 'missed', artworkLookupQuery = ?
+                        WHERE trackId = ? AND artworkPath IS NULL
+                        RETURNING trackId
+                        """, SQLiteValue(lookupQuery), .text(trackID))
+                } else {
+                    changed = try database.query("""
+                        UPDATE local_tracks
+                        SET artworkKey = ?, artworkPath = ?, artworkSource = ?, artworkLookupQuery = ?
+                        WHERE trackId = ?
+                        RETURNING trackId
+                        """, SQLiteValue(artworkKey), SQLiteValue(artworkPath), SQLiteValue(source),
+                        SQLiteValue(lookupQuery), .text(trackID))
+                }
+                return (!changed.isEmpty, try unreferencedLocalArtworkPaths())
+            }
+            orphanArtwork.forEach(removeFile)
+            return updated
+        } catch {
+            if let writtenPath { removeFile(writtenPath) }
+            throw error
+        }
+    }
+
+    private func writeLocalArtworkFile(_ data: Data, key: String) throws -> String? {
+        let relative = "\(Self.localArtworkDirectory)/\(key)"
+        let destination = filesDirectory.appendingPathComponent(relative)
+        guard !FileManager.default.fileExists(atPath: destination.path) else { return nil }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: destination, options: .atomic)
+        var excluded = destination
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? excluded.setResourceValues(values)
+        return relative
     }
 
     private func unreferencedLocalArtworkPaths() throws -> [String] {

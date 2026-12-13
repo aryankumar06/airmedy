@@ -1,5 +1,6 @@
 import AVFoundation
 import SharedLogic
+import UIKit
 import XCTest
 @testable import Airmedy
 
@@ -41,7 +42,7 @@ final class LocalLibraryTests: XCTestCase {
         try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: coverURL)
 
         var libraryRevisions = 0
-        let manager = LocalLibraryManager(store: store, registry: registry) {
+        let manager = LocalLibraryManager(store: store, registry: registry, artworkFetcher: { _, _ in nil }) {
             libraryRevisions += 1
         }
         let result = await manager.rescanAndWait()
@@ -126,7 +127,7 @@ final class LocalLibraryTests: XCTestCase {
         let externalFile = externalDir.appendingPathComponent("Track.wav")
         try writeSilentAudio(at: externalFile, seconds: 1.0)
 
-        let manager = LocalLibraryManager(store: store, registry: registry) {}
+        let manager = LocalLibraryManager(store: store, registry: registry, artworkFetcher: { _, _ in nil }) {}
         let firstIDs = await manager.importAudioFiles(urls: [externalFile])
         let secondIDs = await manager.importAudioFiles(urls: [externalFile])
 
@@ -151,6 +152,192 @@ final class LocalLibraryTests: XCTestCase {
         store = try IOSLibrarySyncStore(filesDirectory: storeDir)
         XCTAssertEqual(store.database.userVersion, IOSLibrarySyncStore.schemaVersion)
         XCTAssertEqual(try store.activeTrackCount(), 1)
+    }
+
+    func testCleansMessyFilenamesAndPreservesTaggedMetadata() {
+        let featTrack = LocalAudioMetadata.resolveTitleAndArtist(
+            tagTitle: nil,
+            tagArtist: nil,
+            filename: "Fell For You - Shubh Ft. Sonam Bajwa (Official Video) | Latest Punjabi Song 2024"
+        )
+        XCTAssertEqual(featTrack.title, "Fell For You")
+        XCTAssertEqual(featTrack.artist, "Shubh Ft. Sonam Bajwa")
+
+        let underscoreTrack = LocalAudioMetadata.resolveTitleAndArtist(
+            tagTitle: nil,
+            tagArtist: nil,
+            filename: "GTA_VI_-_Flower_In_A_Hurry"
+        )
+        XCTAssertEqual(underscoreTrack.title, "Flower In A Hurry")
+        XCTAssertEqual(underscoreTrack.artist, "GTA VI")
+
+        let socialHandleOnly = LocalAudioMetadata.resolveTitleAndArtist(
+            tagTitle: nil,
+            tagArtist: nil,
+            filename: "PinDown.io_@vinodathlete_1773948123456"
+        )
+        XCTAssertEqual(socialHandleOnly.title, "vinodathlete")
+        XCTAssertNil(socialHandleOnly.artist)
+
+        let socialWithTitle = LocalAudioMetadata.resolveTitleAndArtist(
+            tagTitle: nil,
+            tagArtist: nil,
+            filename: "PinDown.io_@vinodathlete_1773948123456_Night_Drive"
+        )
+        XCTAssertEqual(socialWithTitle.title, "Night Drive")
+        XCTAssertEqual(socialWithTitle.artist, "vinodathlete")
+
+        let mvTrack = LocalAudioMetadata.resolveTitleAndArtist(
+            tagTitle: nil,
+            tagArtist: nil,
+            filename: "【MV】 『SHADOWBORN』 Hiroyuki Sawano"
+        )
+        XCTAssertEqual(mvTrack.title, "SHADOWBORN")
+        XCTAssertEqual(mvTrack.artist, "Hiroyuki Sawano")
+
+        let tagged = LocalAudioMetadata.resolveTitleAndArtist(
+            tagTitle: "Shine On You Crazy Diamond (Parts I-V)",
+            tagArtist: "Pink Floyd",
+            filename: "ignored_filename"
+        )
+        XCTAssertEqual(tagged.title, "Shine On You Crazy Diamond (Parts I-V)")
+        XCTAssertEqual(tagged.artist, "Pink Floyd")
+    }
+
+    @MainActor
+    func testDeleteTracksRemovesFilesDatabaseRowsAndIgnoresSyncedIDs() async throws {
+        let firstURL = docsDir.appendingPathComponent("Alpha - Song One.wav")
+        let secondURL = docsDir.appendingPathComponent("Beta - Song Two.wav")
+        try writeSilentAudio(at: firstURL, seconds: 1.0)
+        try writeSilentAudio(at: secondURL, seconds: 1.0)
+
+        try store.database.execute("INSERT INTO sync_plans VALUES('p1', 'desk', '{}', 'active', 1)")
+        try store.database.execute("""
+            INSERT INTO sync_tracks VALUES('p1', 'remote1', 'Remote', 'Artist', 'Album', 'al1', NULL, 0, '2025-01-01', 1, 1, 0, '{}')
+            """)
+
+        var revisionBumps = 0
+        let defaultsSuiteName = "LocalLibraryTests.\(UUID().uuidString)"
+        let defaultsSuite = UserDefaults(suiteName: defaultsSuiteName)!
+        defer { defaultsSuite.removePersistentDomain(forName: defaultsSuiteName) }
+        let manager = LocalLibraryManager(
+            store: store,
+            registry: registry,
+            metadataDefaults: defaultsSuite,
+            artworkFetcher: { _, _ in nil }
+        ) {
+            revisionBumps += 1
+        }
+        _ = await manager.rescanAndWait()
+
+        let localTracks = try await store.libraryTracks().filter { LocalLibraryManager.isLocalTrack($0.id) }
+        XCTAssertEqual(localTracks.count, 2)
+        let firstID = try XCTUnwrap(localTracks.first?.id)
+        let secondID = try XCTUnwrap(localTracks.last?.id)
+
+        try await store.updateTrackMembership([firstID], playlistID: LibraryPlaylist.favoritesID, isMember: true)
+        let revisionsBeforeDelete = revisionBumps
+
+        let removed = await manager.deleteTracks(trackIDs: [firstID, secondID, "remote1"])
+        XCTAssertEqual(removed, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondURL.path))
+        XCTAssertEqual(manager.localTrackCount, 0)
+        XCTAssertEqual(revisionBumps, revisionsBeforeDelete + 1)
+
+        let remaining = try await store.libraryTracks()
+        XCTAssertEqual(remaining.map(\.id), ["remote1"])
+        let favorites = try await store.favoriteTrackIDs()
+        XCTAssertTrue(favorites.isEmpty)
+    }
+
+    @MainActor
+    func testArtworkLookupConfidenceAndCustomArtworkPersistence() async throws {
+        let matched = LocalArtworkLookup.bestMatchArtworkURL(
+            from: [
+                .init(trackName: "Unrelated Track", artistName: "Someone Else",
+                      artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg"),
+                .init(trackName: "Fell For You", artistName: "Shubh",
+                      artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg")
+            ],
+            title: "Fell For You",
+            artists: "Shubh Ft. Sonam Bajwa"
+        )
+        XCTAssertEqual(matched?.absoluteString, "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg")
+
+        let rejected = LocalArtworkLookup.bestMatchArtworkURL(
+            from: [
+                .init(trackName: "vinodathlete remix", artistName: "Random DJ",
+                      artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg")
+            ],
+            title: "vinodathlete",
+            artists: ""
+        )
+        XCTAssertNil(rejected)
+
+        let songURL = docsDir.appendingPathComponent("Fell For You - Shubh Ft. Sonam Bajwa.wav")
+        let clipURL = docsDir.appendingPathComponent("PinDown.io_@vinodathlete_1773948123456.wav")
+        try writeSilentAudio(at: songURL, seconds: 1.0)
+        try writeSilentAudio(at: clipURL, seconds: 1.0)
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24))
+        let testImage = renderer.image { ctx in
+            UIColor.systemPink.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        }
+        let fetchedBytes = try XCTUnwrap(testImage.jpegData(compressionQuality: 0.9))
+
+        let defaultsSuiteName = "LocalArtworkTests.\(UUID().uuidString)"
+        let defaultsSuite = UserDefaults(suiteName: defaultsSuiteName)!
+        defer { defaultsSuite.removePersistentDomain(forName: defaultsSuiteName) }
+
+        var lookupCalls = 0
+        var revisions = 0
+        let manager = LocalLibraryManager(
+            store: store,
+            registry: registry,
+            metadataDefaults: defaultsSuite,
+            artworkFetcher: { title, _ in
+                lookupCalls += 1
+                return title == "Fell For You" ? fetchedBytes : nil
+            }
+        ) {
+            revisions += 1
+        }
+        manager.autoFetchArtwork = false
+
+        _ = await manager.rescanAndWait()
+        XCTAssertEqual(lookupCalls, 0)
+
+        let enriched = await manager.enrichMissingArtworkNow()
+        XCTAssertEqual(enriched, 1)
+        XCTAssertEqual(lookupCalls, 2)
+
+        // Running enrichment again skips both the resolved song and the missed clip.
+        let secondEnrich = await manager.enrichMissingArtworkNow()
+        XCTAssertEqual(secondEnrich, 0)
+        XCTAssertEqual(lookupCalls, 2)
+
+        let tracksAfterFetch = try await store.libraryTracks()
+        let songTrack = try XCTUnwrap(tracksAfterFetch.first { $0.title == "Fell For You" })
+        let clipTrack = try XCTUnwrap(tracksAfterFetch.first { $0.title == "vinodathlete" })
+        XCTAssertNotNil(songTrack.artworkURL)
+        XCTAssertNil(clipTrack.artworkURL)
+
+        // Manual custom artwork is saved for the clip and survives forceReindex scans.
+        let didSetCustom = await manager.setCustomArtwork(trackID: clipTrack.id, rawImageData: fetchedBytes)
+        XCTAssertTrue(didSetCustom)
+        _ = await manager.rescanAndWait(forceReindex: true)
+        let tracksAfterReindex = try await store.libraryTracks()
+        let updatedClip = try XCTUnwrap(tracksAfterReindex.first { $0.id == clipTrack.id })
+        XCTAssertNotNil(updatedClip.artworkURL)
+
+        // Clearing custom artwork removes it cleanly.
+        let cleared = await manager.clearArtwork(trackID: clipTrack.id)
+        XCTAssertTrue(cleared)
+        let finalTracks = try await store.libraryTracks()
+        let clearedClip = try XCTUnwrap(finalTracks.first { $0.id == clipTrack.id })
+        XCTAssertNil(clearedClip.artworkURL)
     }
 
     private func writeSilentAudio(at url: URL, seconds: Double) throws {

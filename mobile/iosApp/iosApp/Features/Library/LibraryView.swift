@@ -45,7 +45,7 @@ struct LibraryView: View {
                         Label("local_library_import_files", systemImage: "doc.badge.plus")
                     }
                     Button {
-                        localLibrary?.rescan()
+                        localLibrary?.rescan(forceReindex: true)
                     } label: {
                         Label(
                             localLibrary?.isScanning == true ? "local_library_scanning" : "local_library_rescan",

@@ -1,6 +1,8 @@
 import OSLog
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 extension EnvironmentValues {
     @Entry var showsAddToPlaylist: Bool = true
@@ -127,6 +129,16 @@ enum LibraryTrackMenuItems {
                 }
             ]))
         }
+        if LocalLibraryManager.isLocalTrack(track.id) {
+            items.append(.section([
+                .action("track_context_set_artwork", "photo", locale: locale) {
+                    menu.wrappedValue.artworkTrack = track
+                },
+                .action("track_context_delete", "trash", locale: locale, destructive: true) {
+                    menu.wrappedValue.deletingTrack = track
+                }
+            ]))
+        }
         return items
     }
 
@@ -140,7 +152,15 @@ enum LibraryTrackMenuItems {
 
 struct LibraryTrackMenuState {
     var sheet: LibraryTrackSheet?
+    var deletingTrack: LibraryDetailTrack?
+    var artworkTrack: LibraryDetailTrack?
+    var photoPickerTrack: LibraryDetailTrack?
+    var filePickerTrack: LibraryDetailTrack?
+    var selectedPhotoItem: PhotosPickerItem?
     var membershipFailed = false
+    var deleteFailed = false
+    var artworkNotFound = false
+    var artworkSaveFailed = false
 
     @MainActor
     static func updateMembership(_ syncModel: SyncModel, trackID: String, playlistID: String, isMember: Bool,
@@ -169,12 +189,134 @@ func addToFavorites(_ trackIDs: [String], using syncModel: SyncModel) async thro
 }
 
 struct LibraryTrackMenuPresentation: ViewModifier {
+    @Environment(LocalLibraryManager.self) private var localLibrary: LocalLibraryManager?
     @Binding var menu: LibraryTrackMenuState
 
     func body(content: Content) -> some View {
+        let confirmingDelete = Binding(
+            get: { menu.deletingTrack != nil },
+            set: { if !$0 { menu.deletingTrack = nil } }
+        )
+        let choosingArtwork = Binding(
+            get: { menu.artworkTrack != nil },
+            set: { if !$0 { menu.artworkTrack = nil } }
+        )
+        let photoPickerPresented = Binding(
+            get: { menu.photoPickerTrack != nil },
+            set: {
+                if !$0 {
+                    menu.photoPickerTrack = nil
+                    menu.selectedPhotoItem = nil
+                }
+            }
+        )
+        let filePickerPresented = Binding(
+            get: { menu.filePickerTrack != nil },
+            set: { if !$0 { menu.filePickerTrack = nil } }
+        )
+
         content
             .sheet(item: $menu.sheet) { LibraryTrackSheetContent(sheet: $0) }
+            .photosPicker(isPresented: photoPickerPresented, selection: $menu.selectedPhotoItem, matching: .images)
+            .background {
+                Color.clear
+                    .fileImporter(
+                        isPresented: filePickerPresented,
+                        allowedContentTypes: [.image],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        guard let track = menu.filePickerTrack else { return }
+                        menu.filePickerTrack = nil
+                        switch result {
+                        case .success(let urls):
+                            guard let url = urls.first, let localLibrary else { return }
+                            Task {
+                                let accessed = url.startAccessingSecurityScopedResource()
+                                defer {
+                                    if accessed { url.stopAccessingSecurityScopedResource() }
+                                }
+                                guard let data = try? Data(contentsOf: url),
+                                      await localLibrary.setCustomArtwork(trackID: track.id, rawImageData: data) else {
+                                    menu.artworkSaveFailed = true
+                                    return
+                                }
+                            }
+                        case .failure:
+                            menu.artworkSaveFailed = true
+                        }
+                    }
+                    .allowsHitTesting(false)
+            }
+            .onChange(of: menu.selectedPhotoItem) { _, item in
+                guard let item, let track = menu.photoPickerTrack, let localLibrary else { return }
+                Task {
+                    defer {
+                        menu.selectedPhotoItem = nil
+                        menu.photoPickerTrack = nil
+                    }
+                    guard let data = try? await item.loadTransferable(type: Data.self),
+                          await localLibrary.setCustomArtwork(trackID: track.id, rawImageData: data) else {
+                        menu.artworkSaveFailed = true
+                        return
+                    }
+                }
+            }
+            .confirmationDialog("track_context_set_artwork", isPresented: choosingArtwork,
+                                titleVisibility: .visible, presenting: menu.artworkTrack) { track in
+                Button("artwork_choose_photos") {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(150))
+                        menu.photoPickerTrack = track
+                    }
+                }
+                Button("artwork_choose_files") {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(150))
+                        menu.filePickerTrack = track
+                    }
+                }
+                Button("artwork_fetch_online") {
+                    Task {
+                        let ok = await localLibrary?.fetchArtworkNow(trackID: track.id) ?? false
+                        if !ok { menu.artworkNotFound = true }
+                    }
+                }
+                if track.artworkURL != nil {
+                    Button("artwork_remove", role: .destructive) {
+                        Task { await localLibrary?.clearArtwork(trackID: track.id) }
+                    }
+                }
+                Button("cancel", role: .cancel) {}
+            }
             .alert("library_track_membership_error", isPresented: $menu.membershipFailed) {
+                Button("ok", role: .cancel) {}
+            }
+            .alert("track_delete_confirm_title", isPresented: confirmingDelete, presenting: menu.deletingTrack) { track in
+                Button("delete", role: .destructive) {
+                    guard let localLibrary else {
+                        menu.deleteFailed = true
+                        return
+                    }
+                    Task {
+                        let deleted = await localLibrary.deleteTracks(trackIDs: [track.id])
+                        if deleted == 0, localLibrary.errorMessage != nil {
+                            menu.deleteFailed = true
+                        }
+                    }
+                }
+                Button("cancel", role: .cancel) {}
+            } message: { track in
+                Text("track_delete_confirm_description \(track.title)")
+            }
+            .alert("track_delete_error", isPresented: $menu.deleteFailed) {
+                Button("ok", role: .cancel) {}
+            }
+            .alert("artwork_not_found_title", isPresented: $menu.artworkNotFound) {
+                Button("ok", role: .cancel) {}
+            } message: {
+                Text("artwork_not_found_description")
+            }
+            .alert("artwork_invalid_image", isPresented: $menu.artworkSaveFailed) {
                 Button("ok", role: .cancel) {}
             }
     }

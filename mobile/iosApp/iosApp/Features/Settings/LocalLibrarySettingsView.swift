@@ -31,7 +31,7 @@ struct LocalLibrarySettingsView: View {
                 .accessibilityIdentifier("localLibrary.importFiles")
 
                 Button {
-                    localLibrary?.rescan()
+                    localLibrary?.rescan(forceReindex: true)
                 } label: {
                     HStack {
                         Label(
@@ -50,6 +50,17 @@ struct LocalLibrarySettingsView: View {
                 }
                 .disabled(localLibrary?.isScanning == true)
                 .accessibilityIdentifier("localLibrary.rescan")
+            }
+
+            if let localLibrary {
+                Section {
+                    Toggle(isOn: Bindable(localLibrary).autoFetchArtwork) {
+                        Label("local_library_auto_artwork", systemImage: "photo.badge.checkmark")
+                    }
+                    .accessibilityIdentifier("localLibrary.autoFetchArtwork")
+                } footer: {
+                    Text(localLibrary.isFetchingArtwork ? "local_library_fetching_artwork" : "local_library_auto_artwork_footer")
+                }
             }
 
             if let sources = localLibrary?.sources, !sources.isEmpty {
