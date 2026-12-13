@@ -14,6 +14,7 @@ struct iOSApp: App {
             AppShellView(router: router)
                 .environment(themePreferences)
                 .environment(dependencies.syncModel)
+                .environment(dependencies.localLibrary)
                 .environment(dependencies.playback)
                 .environment(dependencies.lastFm)
                 .environment(dependencies.playbackPreferences)
@@ -27,6 +28,9 @@ struct iOSApp: App {
                     #if !DEBUG
                     dependencies.appUpdate.checkOnce()
                     #endif
+                }
+                .task {
+                    await dependencies.localLibrary.rescanAndWait()
                 }
                 .sheet(item: Binding(get: { dependencies.appUpdate.pending },
                                      set: { if $0 == nil { dependencies.appUpdate.dismiss() } })) { update in
@@ -51,11 +55,21 @@ struct iOSApp: App {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dependencies.playback.persist() }
+            if phase == .active { dependencies.localLibrary.rescan() }
         }
     }
 
-    /// An `airmedy://pair/v2` link copied from the desktop opens Sync Settings and pairs.
+    /// Handles Last.fm callbacks, `airmedy://pair/v2` pairing links, and local audio files opened in Airmedy.
     private func open(_ url: URL) {
+        if url.isFileURL {
+            Task {
+                let importedIDs = await dependencies.localLibrary.importAudioFiles(urls: [url])
+                if !importedIDs.isEmpty {
+                    dependencies.playback.play(importedIDs, startIndex: 0)
+                }
+            }
+            return
+        }
         if LastFmClient.isCallback(url) {
             Task { await dependencies.lastFm.completeAuthorization(url) }
             return
@@ -73,6 +87,7 @@ struct iOSApp: App {
 @MainActor
 final class AppDependencies {
     let syncModel: SyncModel
+    let localLibrary: LocalLibraryManager
     let playback: PlaybackModel
     let nowPlayingControls: NowPlayingControls
     let lastFm: IOSLastFmService
@@ -90,6 +105,9 @@ final class AppDependencies {
         let identity = PairingIdentityStore()
         let store = SyncModel.openStore()
         syncModel = SyncModel(identity: identity, session: SyncSession(), discovery: TrustedDesktopDiscovery(), store: store)
+        localLibrary = LocalLibraryManager(store: store) { [syncModel] in
+            syncModel.notifyLibraryChanged()
+        }
         playbackPreferences = PlaybackPreferences()
         let library: any PlaybackLibrary = store ?? UnavailablePlaybackLibrary()
         let lastFm = IOSLastFmService(client: LastFmClient(bundle: .main), store: LastFmSessionStore()) { [store] trackID in

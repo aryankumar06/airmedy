@@ -172,7 +172,11 @@ struct FullScreenPlayerView: View {
         GeometryReader { proxy in
             let insets = proxy.safeAreaInsets
             let height = proxy.size.height + insets.top + insets.bottom
-            let artworkReady = resolvedArtworkURL == playback?.item?.artworkURL
+            let currentArtworkURL = playback?.item?.artworkURL
+            let cachedArtworkReady = currentArtworkURL.map {
+                LocalArtworkThumbnailCache.shared.image(at: $0, maxPixelSize: 1024) != nil
+            } ?? true
+            let artworkReady = resolvedArtworkURL == currentArtworkURL || cachedArtworkReady
             let drag = playerDrag(height: height, contentOrigin: proxy.frame(in: .global).origin)
             content(size: proxy.size, drag: drag)
                 .environment(\.playerPanelStableHeight, height)
@@ -188,6 +192,7 @@ struct FullScreenPlayerView: View {
                                             bottom: -insets.bottom, trailing: -insets.trailing))
                 }
                 .environment(\.colorScheme, .dark)
+                .geometryGroup()
                 .offset(y: hasEntered || reduceMotion ? 0 : height)
                 .offset(y: dragOffset)
                 .gesture(drag, including: panel != nil ? .subviews : .all)
@@ -199,7 +204,7 @@ struct FullScreenPlayerView: View {
                 .onChange(of: proxy.size.height > 0 && artworkReady, initial: true) { _, ready in
                     guard ready, !hasEntered else { return }
                     // Start with the same cover image for every frame of the entrance.
-                    withAnimation(reduceMotion ? nil : .timingCurve(0.4, 0, 0.2, 1, duration: 0.52)) {
+                    withAnimation(reduceMotion ? nil : .timingCurve(0.2, 0, 0, 1, duration: 0.36)) {
                         hasEntered = true
                     }
                 }
@@ -246,6 +251,11 @@ struct FullScreenPlayerView: View {
         .accessibilityIdentifier("fullScreenPlayer")
         .accessibilityAction(.escape) { dismiss() }
         .modifier(LibraryTrackMenuPresentation(menu: $trackMenu))
+        .onChange(of: trackID) { previous, current in
+            if previous != nil, current == nil {
+                dismiss()
+            }
+        }
         .task(id: PlayerTrackContextRequest(trackID: trackID, libraryRevision: syncModel?.libraryRevision,
                                             playlistRevision: syncModel?.playlistRevision)) {
             guard let trackID, let syncModel else {
@@ -545,7 +555,6 @@ struct FullScreenPlayerView: View {
             HStack(spacing: 0) {
                 if !compact {
                     favoriteButton(context)
-                        .transition(.opacity)
                 }
                 overflowMenu(context, alignment: compact ? .center : .leading)
             }
@@ -581,21 +590,67 @@ struct FullScreenPlayerView: View {
     private func transport(short: Bool) -> some View {
         let height: CGFloat = short ? 50 : 64
         let isPlaying = playback?.isPlaying == true
-        return HStack(spacing: 20) {
+        let queue = playback?.snapshot.queue ?? PlaybackSnapshot.Queue()
+        return HStack(spacing: 0) {
+            quickQueueButton(
+                "shuffle",
+                active: queue.shuffle,
+                label: "player_shuffle",
+                identifier: "fullScreenPlayer.shuffle"
+            ) {
+                UISelectionFeedbackGenerator().selectionChanged()
+                playback?.toggleShuffle()
+            }
+            Spacer(minLength: 4)
             PlayerTransportButton(control: .previous, iconSize: 30) { playback?.previous() }
                 .frame(minWidth: TransportTapStyle.hitSize, maxWidth: 64)
                 .accessibilityIdentifier("fullScreenPlayer.previous")
+            Spacer(minLength: 4)
             PlayerTransportButton(control: .playPause, iconSize: 44, isPlaying: isPlaying) {
                 playback?.togglePlayPause()
             }
             .frame(minWidth: TransportTapStyle.hitSize, maxWidth: 64)
             .accessibilityIdentifier("fullScreenPlayer.playPause")
+            Spacer(minLength: 4)
             PlayerTransportButton(control: .next, iconSize: 30) { playback?.next() }
                 .frame(minWidth: TransportTapStyle.hitSize, maxWidth: 64)
                 .accessibilityIdentifier("fullScreenPlayer.next")
+            Spacer(minLength: 4)
+            quickQueueButton(
+                queue.repeatMode == .one ? "repeat.1" : "repeat",
+                active: queue.repeatMode != .off,
+                label: repeatLabel(queue.repeatMode),
+                identifier: "fullScreenPlayer.repeat"
+            ) {
+                UISelectionFeedbackGenerator().selectionChanged()
+                playback?.cycleRepeatMode()
+            }
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
+    }
+
+    private func quickQueueButton(
+        _ symbol: String,
+        active: Bool,
+        label: LocalizedStringResource,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(active ? AirmedyColors.primaryColor : .white.opacity(0.65))
+                .frame(width: 36, height: 36)
+                .background(active ? .white.opacity(0.16) : .clear, in: .circle)
+                .frame(width: TransportTapStyle.hitSize, height: TransportTapStyle.hitSize)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
     }
 
     private var secondaryActions: some View {
@@ -710,11 +765,6 @@ struct FullScreenPlayerView: View {
                             .accessibilityLabel(Text("player_mood_radio_active"))
                     }
                     Spacer()
-                    toggleButton("shuffle", active: queue.shuffle, label: "player_shuffle") { playback?.toggleShuffle() }
-                        .accessibilityIdentifier("fullScreenPlayer.shuffle")
-                    toggleButton(queue.repeatMode == .one ? "repeat.1" : "repeat", active: queue.repeatMode != .off,
-                                 label: repeatLabel(queue.repeatMode)) { playback?.cycleRepeatMode() }
-                        .accessibilityIdentifier("fullScreenPlayer.repeat")
                 }
                 .padding(.leading, queueInsets.leading)
                 .padding(.trailing, queueInsets.trailing)
@@ -750,23 +800,6 @@ struct FullScreenPlayerView: View {
     }
 
     // MARK: Building blocks
-
-    private func toggleButton(_ symbol: String, active: Bool, label: LocalizedStringResource,
-                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(active ? Color.black.opacity(0.7) : .white)
-                .frame(width: 64, height: 36)
-                .background(.white.opacity(active ? 0.8 : 0.1), in: .capsule)
-                .frame(minHeight: 44)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
-        .accessibilityLabel(Text(label))
-        .accessibilityAddTraits(active ? .isSelected : [])
-    }
 
     private func overflowMenu(_ context: (track: LibraryDetailTrack, isFavorite: Bool)?,
                               alignment: Alignment) -> some View {
@@ -824,7 +857,7 @@ struct FullScreenPlayerView: View {
         } label: {
             let bounceCurve = UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.4, y: 0),
                                                endControlPoint: UnitPoint(x: 0.2, y: 1))
-            let bounces = isFavorite && !reduceMotion
+            let bounces = isFavorite && !reduceMotion && favoriteBounce > 0
             circleButtonLabel(isFavorite ? "star.fill" : "star", alignment: .trailing)
                 .keyframeAnimator(initialValue: CGFloat(1), trigger: favoriteBounce) { label, scale in
                     label.scaleEffect(bounces ? scale : 1)
@@ -833,7 +866,7 @@ struct FullScreenPlayerView: View {
                     LinearKeyframe(1.14, duration: 0.12, timingCurve: bounceCurve)
                     LinearKeyframe(1, duration: 0.18, timingCurve: bounceCurve)
                 }
-                .id(context?.track.id)
+                .animation(nil, value: context?.track.id)
         }
         .buttonStyle(.plain)
         .disabled(context == nil)

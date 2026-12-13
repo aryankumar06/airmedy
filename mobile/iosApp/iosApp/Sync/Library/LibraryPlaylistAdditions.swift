@@ -104,32 +104,31 @@ extension IOSLibrarySyncStore {
 
     @concurrent func updateTrackMembership(_ trackIDs: [String], playlistID: String, isMember: Bool) async throws {
         try database.transaction {
-            guard let planID = try database.query("SELECT planId FROM sync_plans WHERE active = 1").first?["planId"]?.string else {
-                throw LibraryStoreError.playlistUnavailable
-            }
             let favorites = playlistID == LibraryPlaylist.favoritesID
             if !favorites {
                 let target = try playlistEditTarget(id: playlistID)
                 guard target["syncFailed"]?.int != 1 else { throw LibraryStoreError.playlistUnavailable }
             }
-            let operation = favorites ? "SET_FAVORITE" : (isMember ? "ADD_TRACK" : "REMOVE_TRACK")
             let timestamp = try nextPlaylistTimestamp(id: playlistID)
             for (offset, trackID) in trackIDs.enumerated() {
                 try Task.checkCancellation()
                 try database.execute("""
                     INSERT INTO playlist_edits(playlistId, trackId, mutationId, updatedAt, operation, isMember)
-                    SELECT ?1, trackId, ?2, ?3, ?4, ?5 FROM sync_tracks
-                    WHERE planId = ?6 AND trackId = ?7 AND ?5 <> COALESCE(
-                        (SELECT isMember FROM playlist_edits WHERE playlistId = ?1 AND trackId = ?7
+                    SELECT ?1, trackId, ?2, ?3, ?4, ?5 FROM active_library_tracks
+                    WHERE trackId = ?6 AND ?5 <> COALESCE(
+                        (SELECT isMember FROM playlist_edits WHERE playlistId = ?1 AND trackId = ?6
                          AND isMember IS NOT NULL ORDER BY updatedAt DESC LIMIT 1),
-                        CASE WHEN ?8 THEN COALESCE(json_extract(rawJson, '$.is_favorite'), 0)
+                        CASE WHEN ?7 THEN COALESCE(json_extract(rawJson, '$.is_favorite'), 0)
                         ELSE EXISTS (
-                            SELECT 1 FROM sync_playlists s JOIN json_each(s.trackIdsJson) member
-                            WHERE s.planId = ?6 AND s.playlistId = ?1 AND member.value = ?7
+                            SELECT 1 FROM sync_playlists s
+                            JOIN sync_plans p ON p.planId = s.planId AND p.active = 1
+                            JOIN json_each(s.trackIdsJson) member
+                            WHERE s.playlistId = ?1 AND member.value = ?6
                         ) END
                     )
                     """, .text(playlistID), .text(UUID().uuidString.lowercased()), .integer(timestamp + Int64(offset)),
-                    .text(operation), SQLiteValue(isMember), .text(planID), .text(trackID), SQLiteValue(favorites))
+                    .text(favorites ? "SET_FAVORITE" : (isMember ? "ADD_TRACK" : "REMOVE_TRACK")),
+                    SQLiteValue(isMember), .text(trackID), SQLiteValue(favorites))
             }
         }
     }
@@ -155,7 +154,7 @@ extension IOSLibrarySyncStore {
         try database.query("""
             SELECT playlistId, trackId, mutationId, updatedAt, name, artworkHash, description, operation, isMember,
                 previousTrackId, nextTrackId
-            FROM playlist_edits WHERE acknowledged = 0
+            FROM playlist_edits WHERE acknowledged = 0 AND (trackId IS NULL OR trackId NOT LIKE 'local:%')
             UNION ALL
             SELECT playlistId, NULL, createMutationId, updatedAt, name, NULL, NULL, 'CREATE', NULL, NULL, NULL
             FROM local_playlists WHERE createMutationId IS NOT NULL

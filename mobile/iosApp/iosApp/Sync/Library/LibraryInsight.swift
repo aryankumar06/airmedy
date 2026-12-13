@@ -3,10 +3,7 @@ import Foundation
 extension IOSLibrarySyncStore {
     @concurrent func libraryInsight(_ period: InsightPeriod, now: Date, calendar: Calendar = .current) async throws -> LibraryInsight {
         let dates = InsightDates(period, now: now, calendar: calendar)
-        let rows = try database.query("""
-            SELECT t.createdAt, t.rawJson
-            FROM sync_tracks t JOIN sync_plans p ON p.planId = t.planId AND p.active = 1
-            """)
+        let rows = try database.query("SELECT createdAt, rawJson FROM active_library_tracks")
         var result = LibraryInsight(tracks: rows.count)
         var albums: Set<String> = []
         var artists: Set<String> = []

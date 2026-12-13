@@ -13,11 +13,16 @@ struct HomeView: View {
     @Environment(\.airmedyColors) private var colors
     @Environment(SyncModel.self) private var syncModel: SyncModel?
     @Environment(PlaybackModel.self) private var playback: PlaybackModel?
+    @Environment(LocalLibraryManager.self) private var localLibrary: LocalLibraryManager?
+    @Environment(AppRouter.self) private var router: AppRouter?
+    @AppStorage("home.listenerName") private var listenerName = ""
     @State private var tracks: HomeTracks?
     @State private var loadFailed = false
     @State private var retry = 0
     @State private var favoriteTrackIDs: Set<String> = []
     @State private var trackMenu = LibraryTrackMenuState()
+    @State private var isFolderPickerPresented = false
+    @State private var isFilePickerPresented = false
 
     var body: some View {
         ScrollView {
@@ -37,8 +42,54 @@ struct HomeView: View {
                     }
                 }
             } else if tracks != nil || syncModel == nil {
-                SettingsHeroSection(title: Text("library_empty_title"), description: Text("library_empty_description")) {
-                    SettingsIcon(systemName: "music.note", size: 64, tint: colors.primary)
+                VStack(alignment: .leading, spacing: 16) {
+                    SettingsHeroSection(title: Text("home_empty_title"), description: Text("home_empty_description")) {
+                        SettingsIcon(systemName: "music.note", size: 64, tint: colors.primary)
+                    }
+
+                    VStack(spacing: 10) {
+                        Button {
+                            isFolderPickerPresented = true
+                        } label: {
+                            Label("local_library_add_folder", systemImage: "folder.badge.plus")
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(colors.primary, in: .rect(cornerRadius: 12))
+                                .foregroundStyle(colors.onPrimary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.addFolder")
+
+                        Button {
+                            isFilePickerPresented = true
+                        } label: {
+                            Label("local_library_import_files", systemImage: "doc.badge.plus")
+                                .font(.body.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(colors.buttonSecondary, in: .rect(cornerRadius: 12))
+                                .foregroundStyle(colors.textMain)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("home.importFiles")
+
+                        if router != nil {
+                            Button {
+                                router?.select(.settings)
+                                router?.popToRoot(.settings)
+                                router?.push(SettingsRoute.sync, in: .settings)
+                            } label: {
+                                Label("local_library_sync_mac", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .foregroundStyle(colors.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("home.syncFromMac")
+                        }
+                    }
                 }
                 .padding(16)
                 .background(colors.card, in: .rect(cornerRadius: 20))
@@ -51,7 +102,8 @@ struct HomeView: View {
         .background(colors.background)
         .rootTabHeader {
             TimelineView(.everyMinute) { context in
-                Text(Self.greetingTitle(hour: Calendar.autoupdatingCurrent.component(.hour, from: context.date)))
+                let hour = Calendar.autoupdatingCurrent.component(.hour, from: context.date)
+                Text(Self.greetingText(hour: hour, name: listenerName))
             }
         }
         .navigationDestination(for: LibraryTrackDestination.self) { route in
@@ -61,6 +113,11 @@ struct HomeView: View {
             }
         }
         .modifier(LibraryTrackMenuPresentation(menu: $trackMenu))
+        .localLibraryImporters(
+            isFolderPickerPresented: $isFolderPickerPresented,
+            isFilePickerPresented: $isFilePickerPresented,
+            localLibrary: localLibrary
+        )
         .environment(\.libraryFavoriteTrackIDs, favoriteTrackIDs)
         .task(id: [syncModel?.libraryRevision, syncModel?.listeningRevision, playback?.listeningRevision, retry]) {
             guard let syncModel, !syncModel.storageUnavailable else { return }
@@ -86,6 +143,12 @@ struct HomeView: View {
             }
         }
         .accessibilityIdentifier("screen.home")
+    }
+
+    static func greetingText(hour: Int, name: String = "Aryan") -> String {
+        let base = String(localized: greetingTitle(hour: hour))
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? base : "\(base) \(trimmed)"
     }
 
     static func greetingTitle(hour: Int) -> LocalizedStringResource {

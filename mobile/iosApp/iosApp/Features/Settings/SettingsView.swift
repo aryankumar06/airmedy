@@ -7,6 +7,7 @@ struct SettingsView: View {
             Section {
                 row(.appearance, symbol: "paintpalette", tint: AirmedyColors.SettingsIconTint.appearance)
                 row(.sync, symbol: "arrow.triangle.2.circlepath", tint: AirmedyColors.SettingsIconTint.sync)
+                row(.localLibrary, symbol: "folder", tint: AirmedyColors.SettingsIconTint.localLibrary)
                 row(.playback, symbol: "hifispeaker", tint: AirmedyColors.SettingsIconTint.playback)
                 row(.integration, symbol: "puzzlepiece.extension", tint: AirmedyColors.SettingsIconTint.integration)
                 row(.about, symbol: "info.circle", tint: AirmedyColors.SettingsIconTint.about)
