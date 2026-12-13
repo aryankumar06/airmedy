@@ -26510,6 +26510,17 @@
         }
       }
     },
+    "local_library_analyzing_audio" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Analyzing local tracks for Mood Radio…"
+          }
+        }
+      }
+    },
     "local_library_auto_artwork" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -26807,6 +26818,39 @@
         }
       }
     },
+    "playback_auto_play_similar" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auto-Play Similar Tracks"
+          }
+        }
+      }
+    },
+    "playback_auto_play_similar_footer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically continues with similar tracks from your library when the queue ends."
+          }
+        }
+      }
+    },
+    "player_mood_radio_toggle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mood Radio"
+          }
+        }
+      }
+    },
     "settings_local_library" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -26825,6 +26869,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Delete Track"
+          }
+        }
+      }
+    },
+    "track_context_play_similar" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Play Similar Tracks"
           }
         }
       }

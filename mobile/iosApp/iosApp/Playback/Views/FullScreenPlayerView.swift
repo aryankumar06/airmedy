@@ -657,6 +657,7 @@ struct FullScreenPlayerView: View {
         let outputSymbol = airPlayOutput?.symbol
         return HStack(spacing: 0) {
             panelButton(.lyrics)
+            radioActionButton
             RoutePickerButton(isAirPlayActive: airPlayOutput != nil)
                 .frame(width: 44, height: 44)
                 .scaleEffect(1.1)
@@ -701,6 +702,29 @@ struct FullScreenPlayerView: View {
             .receive(on: RunLoop.main)) { _ in
             refreshAirPlayOutput()
         }
+    }
+
+    private var radioActionButton: some View {
+        let active = playback?.snapshot.moodRadioActive == true
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            playback?.toggleCurrentTrackRadio()
+        } label: {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(active ? AirmedyColors.primaryColor : .white.opacity(0.6))
+                .frame(width: 48, height: 48)
+                .background(active ? .white.opacity(0.16) : .clear, in: .circle)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(playback?.item == nil)
+        .opacity(playback?.item == nil ? 0.35 : 1)
+        .animation(reduceMotion ? nil : .timingCurve(0.4, 0, 0.2, 1, duration: Self.panelButtonSelectionDuration), value: active)
+        .accessibilityLabel(Text("player_mood_radio_toggle"))
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier("fullScreenPlayer.moodRadio")
+        .frame(maxWidth: .infinity)
     }
 
     private func refreshAirPlayOutput() {

@@ -30,6 +30,14 @@ struct PlaybackSettingsView: View {
             }
 
             Section {
+                Toggle(isOn: $preferences.autoPlaySimilar) {
+                    Text("playback_auto_play_similar")
+                }
+            } footer: {
+                Text("playback_auto_play_similar_footer")
+            }
+
+            Section {
                 SettingsRadioList(options: [false, true], selection: $preferences.livingArtworkBackground) { living in
                     living ? Text("playback_background_living") : Text("playback_background_solid")
                 }

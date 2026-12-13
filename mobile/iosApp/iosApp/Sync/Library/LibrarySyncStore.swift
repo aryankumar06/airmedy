@@ -12,7 +12,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
     let filesDirectory: URL
     let database: SQLiteDatabase
 
-    static let schemaVersion = 9
+    static let schemaVersion = 10
     static let assetsDirectory = "library-sync/assets"
     static let localArtworkDirectory = "local-artwork"
     static let documentsSourceID = "documents"
@@ -777,7 +777,7 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
                 .compactMap { $0["relativePath"]?.string }
             for table in ["sync_assets", "sync_tracks", "sync_playlists", "sync_documents", "sync_plans", "listening_sessions",
                           "playback_attempts", "daily_track_listening_stats", "daily_playback_attempt_stats", "provider_lyrics",
-                          "local_playlists", "playlist_edits", "local_tracks", "local_lyrics", "local_sources"] {
+                          "local_playlists", "playlist_edits", "local_tracks", "local_lyrics", "local_analysis", "local_sources"] {
                 try database.execute("DELETE FROM \(table)")
             }
             return owned
@@ -950,6 +950,13 @@ final class IOSLibrarySyncStore: NSObject, SharedLogic.LibrarySyncStore, Playlis
             try database.execute("""
                 CREATE TABLE IF NOT EXISTS local_lyrics(trackId TEXT NOT NULL PRIMARY KEY, content TEXT NOT NULL,
                     source TEXT NOT NULL, format TEXT)
+                """)
+            try database.execute("""
+                CREATE TABLE IF NOT EXISTS local_analysis(trackId TEXT NOT NULL PRIMARY KEY,
+                    rms REAL NOT NULL, spectralCentroid REAL NOT NULL, spectralFlux REAL NOT NULL,
+                    crest REAL NOT NULL, onsetVariance REAL NOT NULL,
+                    energy REAL NOT NULL, danceability REAL NOT NULL, brightness REAL NOT NULL,
+                    tempo REAL NOT NULL, loudnessLufs REAL, truePeak REAL, analysisVersion INTEGER NOT NULL)
                 """)
             try database.execute("DROP VIEW IF EXISTS active_library_tracks")
             try database.execute("""

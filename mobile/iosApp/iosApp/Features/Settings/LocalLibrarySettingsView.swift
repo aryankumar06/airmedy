@@ -59,7 +59,13 @@ struct LocalLibrarySettingsView: View {
                     }
                     .accessibilityIdentifier("localLibrary.autoFetchArtwork")
                 } footer: {
-                    Text(localLibrary.isFetchingArtwork ? "local_library_fetching_artwork" : "local_library_auto_artwork_footer")
+                    if localLibrary.isAnalyzingAudio {
+                        Text("local_library_analyzing_audio")
+                    } else if localLibrary.isFetchingArtwork {
+                        Text("local_library_fetching_artwork")
+                    } else {
+                        Text("local_library_auto_artwork_footer")
+                    }
                 }
             }
 

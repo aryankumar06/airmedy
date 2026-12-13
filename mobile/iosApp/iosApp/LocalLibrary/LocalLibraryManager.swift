@@ -6,11 +6,13 @@ import Observation
 @Observable
 final class LocalLibraryManager {
     typealias ArtworkFetcher = @Sendable (_ title: String, _ artists: String) async -> Data?
+    typealias AudioAnalyzer = @Sendable (_ url: URL) async -> LocalAudioAnalyzer.RawResult?
 
     private(set) var sources: [LocalFolderSource] = []
     private(set) var localTrackCount = 0
     private(set) var isScanning = false
     private(set) var isFetchingArtwork = false
+    private(set) var isAnalyzingAudio = false
     private(set) var lastScannedAt: Date?
     var errorMessage: String?
 
@@ -32,9 +34,11 @@ final class LocalLibraryManager {
     @ObservationIgnored private let registry: LocalSourceAccessRegistry
     @ObservationIgnored private let metadataDefaults: UserDefaults
     @ObservationIgnored private let artworkFetcher: ArtworkFetcher
+    @ObservationIgnored private let audioAnalyzer: AudioAnalyzer
     @ObservationIgnored private let onLibraryChanged: @MainActor () -> Void
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var artworkTask: Task<Void, Never>?
+    @ObservationIgnored private var analysisTask: Task<Void, Never>?
 
     private static let metadataVersionKey = "localLibrary.metadataVersion"
     private static let autoFetchArtworkKey = "localLibrary.autoFetchArtwork"
@@ -50,12 +54,16 @@ final class LocalLibraryManager {
         artworkFetcher: @escaping ArtworkFetcher = { title, artists in
             await LocalArtworkLookup.fetchArtworkData(title: title, artists: artists)
         },
+        audioAnalyzer: @escaping AudioAnalyzer = { url in
+            await LocalLibraryManager.analyzeAudioFile(url: url)
+        },
         onLibraryChanged: @escaping @MainActor () -> Void
     ) {
         self.store = store
         self.registry = registry
         self.metadataDefaults = metadataDefaults
         self.artworkFetcher = artworkFetcher
+        self.audioAnalyzer = audioAnalyzer
         self.onLibraryChanged = onLibraryChanged
         self.autoFetchArtwork = metadataDefaults.object(forKey: Self.autoFetchArtworkKey) == nil
             ? true
@@ -147,6 +155,7 @@ final class LocalLibraryManager {
                 if autoFetchArtwork {
                     triggerArtworkEnrichment()
                 }
+                triggerAudioAnalysis()
             } catch is CancellationError {
                 return
             } catch {
@@ -179,6 +188,7 @@ final class LocalLibraryManager {
             if autoFetchArtwork {
                 triggerArtworkEnrichment()
             }
+            triggerAudioAnalysis()
             return result
         } catch is CancellationError {
             return nil
@@ -255,6 +265,9 @@ final class LocalLibraryManager {
         artworkTask?.cancel()
         artworkTask = nil
         isFetchingArtwork = false
+        analysisTask?.cancel()
+        analysisTask = nil
+        isAnalyzingAudio = false
         errorMessage = nil
 
         do {
@@ -427,6 +440,93 @@ final class LocalLibraryManager {
             Log.localLibrary.error("Unable to clear artwork for track \(trackID, privacy: .public): \(String(describing: error))")
             return false
         }
+    }
+
+    func triggerAudioAnalysis() {
+        guard store != nil else { return }
+        analysisTask?.cancel()
+        analysisTask = Task(priority: .utility) { [weak self] in
+            await self?.analyzePendingLocalTracksNow()
+        }
+    }
+
+    @discardableResult
+    func analyzePendingLocalTracksNow() async -> Int {
+        guard let store else { return 0 }
+        isAnalyzingAudio = true
+        defer { isAnalyzingAudio = false }
+        var analyzedTotal = 0
+        var attemptedTrackIDs: Set<String> = []
+        let analyzer = self.audioAnalyzer
+
+        do {
+            while !Task.isCancelled {
+                let pending = try store.localTracksPendingAnalysis(
+                    version: LocalAudioAnalyzer.analysisVersion,
+                    limit: 20
+                ).filter { !attemptedTrackIDs.contains($0.trackID) }
+                guard !pending.isEmpty else { break }
+
+                var resolvedItems: [(trackID: String, url: URL)] = []
+                for item in pending {
+                    attemptedTrackIDs.insert(item.trackID)
+                    if let url = registry.resolveURL(sourceID: item.sourceID, relativePath: item.relativePath) {
+                        resolvedItems.append((item.trackID, url))
+                    }
+                }
+                guard !resolvedItems.isEmpty else { continue }
+
+                var results: [(trackID: String, result: LocalAudioAnalyzer.RawResult)] = []
+                await withTaskGroup(of: (String, LocalAudioAnalyzer.RawResult?).self) { group in
+                    var index = 0
+                    let initial = min(2, resolvedItems.count)
+                    while index < initial {
+                        let target = resolvedItems[index]
+                        index += 1
+                        group.addTask {
+                            let result = await analyzer(target.url)
+                            return (target.trackID, result)
+                        }
+                    }
+                    for await (trackID, result) in group {
+                        if let result {
+                            results.append((trackID, result))
+                        }
+                        if index < resolvedItems.count, !Task.isCancelled {
+                            let target = resolvedItems[index]
+                            index += 1
+                            group.addTask {
+                                let result = await analyzer(target.url)
+                                return (target.trackID, result)
+                            }
+                        }
+                    }
+                }
+
+                guard !Task.isCancelled else { break }
+                if !results.isEmpty {
+                    let saved = try store.saveLocalAnalysisBatch(results, version: LocalAudioAnalyzer.analysisVersion)
+                    if saved > 0 {
+                        analyzedTotal += saved
+                        onLibraryChanged()
+                    }
+                }
+            }
+        } catch is CancellationError {
+            return analyzedTotal
+        } catch {
+            Log.localLibrary.error("Unable to analyze local tracks: \(String(describing: error))")
+        }
+        return analyzedTotal
+    }
+
+    @concurrent
+    private static func analyzeAudioFile(url: URL) async -> LocalAudioAnalyzer.RawResult? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        return LocalAudioAnalyzer.analyze(url: url)
     }
 
     @discardableResult

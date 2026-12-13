@@ -45,9 +45,14 @@ struct LibraryDetailTrackActions<Content: View>: View {
 enum LibraryTrackMenuItems {
     @MainActor
     static func moodRadio(trackID: String, playback: PlaybackModel?, locale: Locale) -> [LibraryMenuItem] {
-        guard let playback, playback.moodRadioEligibleTrackIDs.contains(trackID) else { return [] }
-        return [.action("track_context_start_mood_radio", "dot.radiowaves.left.and.right", locale: locale) {
-            playback.startMoodRadio(seedID: trackID)
+        guard let playback else { return [] }
+        if playback.moodRadioEligibleTrackIDs.contains(trackID) {
+            return [.action("track_context_start_mood_radio", "dot.radiowaves.left.and.right", locale: locale) {
+                playback.startMoodRadio(seedID: trackID)
+            }]
+        }
+        return [.action("track_context_play_similar", "dot.radiowaves.left.and.right", locale: locale) {
+            playback.startSimilarRadio(seedID: trackID)
         }]
     }
 

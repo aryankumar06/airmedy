@@ -79,6 +79,8 @@ final class PlaybackModel {
     func playNext(_ trackIDs: [String]) { Task { await service.playNext(trackIDs) } }
     func append(_ trackIDs: [String]) { Task { await service.append(trackIDs) } }
     func startMoodRadio(seedID: String) { Task { await service.startMoodRadio(seedID: seedID) } }
+    func startSimilarRadio(seedID: String) { Task { await service.startSimilarRadio(seedID: seedID) } }
+    func toggleCurrentTrackRadio() { Task { await service.toggleCurrentTrackRadio() } }
     func togglePlayPause() { Task { await service.togglePlayPause() } }
     @discardableResult
     func next() -> Task<String?, Never> { Task { await service.next() } }

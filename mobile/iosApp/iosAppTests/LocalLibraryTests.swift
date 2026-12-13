@@ -42,7 +42,12 @@ final class LocalLibraryTests: XCTestCase {
         try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: coverURL)
 
         var libraryRevisions = 0
-        let manager = LocalLibraryManager(store: store, registry: registry, artworkFetcher: { _, _ in nil }) {
+        let manager = LocalLibraryManager(
+            store: store,
+            registry: registry,
+            artworkFetcher: { _, _ in nil },
+            audioAnalyzer: { _ in nil }
+        ) {
             libraryRevisions += 1
         }
         let result = await manager.rescanAndWait()
@@ -127,7 +132,12 @@ final class LocalLibraryTests: XCTestCase {
         let externalFile = externalDir.appendingPathComponent("Track.wav")
         try writeSilentAudio(at: externalFile, seconds: 1.0)
 
-        let manager = LocalLibraryManager(store: store, registry: registry, artworkFetcher: { _, _ in nil }) {}
+        let manager = LocalLibraryManager(
+            store: store,
+            registry: registry,
+            artworkFetcher: { _, _ in nil },
+            audioAnalyzer: { _ in nil }
+        ) {}
         let firstIDs = await manager.importAudioFiles(urls: [externalFile])
         let secondIDs = await manager.importAudioFiles(urls: [externalFile])
 
@@ -224,7 +234,8 @@ final class LocalLibraryTests: XCTestCase {
             store: store,
             registry: registry,
             metadataDefaults: defaultsSuite,
-            artworkFetcher: { _, _ in nil }
+            artworkFetcher: { _, _ in nil },
+            audioAnalyzer: { _ in nil }
         ) {
             revisionBumps += 1
         }
@@ -300,7 +311,8 @@ final class LocalLibraryTests: XCTestCase {
             artworkFetcher: { title, _ in
                 lookupCalls += 1
                 return title == "Fell For You" ? fetchedBytes : nil
-            }
+            },
+            audioAnalyzer: { _ in nil }
         ) {
             revisions += 1
         }
@@ -338,6 +350,135 @@ final class LocalLibraryTests: XCTestCase {
         let finalTracks = try await store.libraryTracks()
         let clearedClip = try XCTUnwrap(finalTracks.first { $0.id == clipTrack.id })
         XCTAssertNil(clearedClip.artworkURL)
+    }
+
+    @MainActor
+    func testOnDeviceAudioAnalyzerPopulatesMoodRadioAndRecommendations() async throws {
+        let calmOne = docsDir.appendingPathComponent("Calm One.wav")
+        let calmTwo = docsDir.appendingPathComponent("Calm Two.wav")
+        let brightLoud = docsDir.appendingPathComponent("Bright Loud.wav")
+        try writeToneAudio(at: calmOne, seconds: 1.5, frequency: 220, amplitude: 0.06, pulseHz: nil)
+        try writeToneAudio(at: calmTwo, seconds: 1.5, frequency: 240, amplitude: 0.08, pulseHz: nil)
+        try writeToneAudio(at: brightLoud, seconds: 1.5, frequency: 2_600, amplitude: 0.75, pulseHz: 2.0)
+
+        let defaultsSuiteName = "LocalAnalysisTests.\(UUID().uuidString)"
+        let defaultsSuite = UserDefaults(suiteName: defaultsSuiteName)!
+        defer { defaultsSuite.removePersistentDomain(forName: defaultsSuiteName) }
+
+        let manager = LocalLibraryManager(
+            store: store,
+            registry: registry,
+            metadataDefaults: defaultsSuite,
+            artworkFetcher: { _, _ in nil }
+        ) {}
+        manager.autoFetchArtwork = false
+
+        _ = await manager.rescanAndWait()
+        let analyzedCount = await manager.analyzePendingLocalTracksNow()
+        XCTAssertEqual(analyzedCount, 3)
+
+        let tracks = try await store.libraryTracks()
+        let calmOneID = try XCTUnwrap(tracks.first { $0.title == "Calm One" }?.id)
+        let calmTwoID = try XCTUnwrap(tracks.first { $0.title == "Calm Two" }?.id)
+        let brightID = try XCTUnwrap(tracks.first { $0.title == "Bright Loud" }?.id)
+
+        let moodTracks = try store.moodRadioTracks()
+        XCTAssertEqual(Set(moodTracks.map(\.id)), Set([calmOneID, calmTwoID, brightID]))
+
+        let calmMood = try XCTUnwrap(moodTracks.first { $0.id == calmOneID })
+        let brightMood = try XCTUnwrap(moodTracks.first { $0.id == brightID })
+        XCTAssertGreaterThan(brightMood.energy?.doubleValue ?? 0, calmMood.energy?.doubleValue ?? 1)
+        XCTAssertGreaterThan(brightMood.brightness?.doubleValue ?? 0, calmMood.brightness?.doubleValue ?? 1)
+
+        // Second pass finds no pending tracks left to analyze.
+        let secondAnalyze = await manager.analyzePendingLocalTracksNow()
+        XCTAssertEqual(secondAnalyze, 0)
+
+        let recommended = try store.recommendedTrackIDs(seedID: calmOneID, excludedIDs: [], limit: 2)
+        XCTAssertEqual(recommended.first, calmTwoID)
+    }
+
+    @MainActor
+    func testHybridRecommendationsAndAutoPlayContinueQueue() async throws {
+        let a1 = docsDir.appendingPathComponent("Shubh - Track One.wav")
+        let a2 = docsDir.appendingPathComponent("Shubh Ft. Guest - Track Two.wav")
+        let b1 = docsDir.appendingPathComponent("Other Artist - Track Three.wav")
+        try writeSilentAudio(at: a1, seconds: 0.6)
+        try writeSilentAudio(at: a2, seconds: 0.6)
+        try writeSilentAudio(at: b1, seconds: 0.6)
+
+        let defaultsSuiteName = "HybridRecsTests.\(UUID().uuidString)"
+        let defaultsSuite = UserDefaults(suiteName: defaultsSuiteName)!
+        defer { defaultsSuite.removePersistentDomain(forName: defaultsSuiteName) }
+
+        let manager = LocalLibraryManager(
+            store: store,
+            registry: registry,
+            metadataDefaults: defaultsSuite,
+            artworkFetcher: { _, _ in nil },
+            audioAnalyzer: { _ in nil }
+        ) {}
+        manager.autoFetchArtwork = false
+
+        _ = await manager.rescanAndWait()
+        let tracks = try await store.libraryTracks()
+        let a1ID = try XCTUnwrap(tracks.first { $0.title == "Track One" }?.id)
+        let a2ID = try XCTUnwrap(tracks.first { $0.title == "Track Two" }?.id)
+        let b1ID = try XCTUnwrap(tracks.first { $0.title == "Track Three" }?.id)
+
+        // Metadata affinity ranks the matching artist first even before audio analysis completes.
+        let recs = try store.recommendedTrackIDs(seedID: a1ID, excludedIDs: [], limit: 5)
+        XCTAssertEqual(recs.first, a2ID)
+        XCTAssertEqual(Set(recs), Set([a2ID, b1ID]))
+
+        let sessionSuite = "HybridAutoPlaySession.\(UUID().uuidString)"
+        let sessionDefaults = try XCTUnwrap(UserDefaults(suiteName: sessionSuite))
+        defer { sessionDefaults.removePersistentDomain(forName: sessionSuite) }
+        let session = PlaybackSessionStore(defaults: sessionDefaults)
+        session.save(.init(snapshot: PlaybackQueueSnapshot(
+            originalTrackIds: [a1ID],
+            activeTrackIds: [a1ID],
+            currentIndex: 0,
+            shuffle: false,
+            repeatMode: .off
+        ), positionMs: 0))
+
+        let controls = NowPlayingControls(favoriteMembership: { _ in nil }, updateFavoriteMembership: { _, _ in })
+        defer { controls.teardown() }
+        let service = PlaybackService(library: store, sessionStore: session, controls: controls, deviceID: { nil })
+        var settings = PlaybackSettings()
+        settings.autoPlaySimilar = true
+        await service.start(settings: settings, onNormalizationUnavailable: {})
+
+        let nextTrackID = await service.next()
+        XCTAssertEqual(nextTrackID, a2ID)
+        var updates = await service.updates().makeAsyncIterator()
+        let snapshot = await updates.next()
+        XCTAssertEqual(snapshot?.moodRadioActive, true)
+        XCTAssertEqual(snapshot?.queue.trackIDs.prefix(2).map(\.self), [a1ID, a2ID])
+        await service.clearQueue()
+    }
+
+    private func writeToneAudio(
+        at url: URL,
+        seconds: Double,
+        frequency: Double,
+        amplitude: Double,
+        pulseHz: Double?
+    ) throws {
+        let sampleRate = 44_100.0
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1))
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        let frames = AVAudioFrameCount((seconds * sampleRate).rounded())
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+        for index in 0..<Int(frames) {
+            let t = Double(index) / sampleRate
+            let envelope = pulseHz.map { 0.4 + 0.6 * max(0, sin(2 * .pi * $0 * t)) } ?? 1.0
+            channel[index] = Float(amplitude * envelope * sin(2 * .pi * frequency * t))
+        }
+        try file.write(from: buffer)
     }
 
     private func writeSilentAudio(at url: URL, seconds: Double) throws {

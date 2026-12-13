@@ -75,6 +75,10 @@ final class PlaybackPreferencesTests: XCTestCase {
         XCTAssertEqual(received.last?.normalizationEnabled, true)
         preferences.disableNormalization()
         XCTAssertEqual(received.last?.normalizationEnabled, false)
+
+        XCTAssertTrue(preferences.autoPlaySimilar)
+        preferences.autoPlaySimilar = false
+        XCTAssertFalse(PlaybackPreferences(defaults: defaults).autoPlaySimilar)
     }
 }
 

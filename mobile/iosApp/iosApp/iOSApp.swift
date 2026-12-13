@@ -157,6 +157,7 @@ private struct UnavailablePlaybackLibrary: PlaybackLibrary {
     func albumLoudness(albumID: String) throws -> [PlaybackItem.Loudness] { [] }
     func hasLoudnessAnalysis() throws -> Bool { false }
     func moodRadioTracks() throws -> [MoodRadioTrack] { [] }
+    func recommendedTrackIDs(seedID: String, excludedIDs: Set<String>, limit: Int) throws -> [String] { [] }
     func recordListening(_ write: any ListeningWrite) throws {}
     func recoverListening(now: Int64, before: Int64) throws {}
 }

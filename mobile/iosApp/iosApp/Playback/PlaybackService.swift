@@ -121,6 +121,7 @@ actor PlaybackService {
     private var moodRadioTracks: [MoodRadioTrack] = []
     private var moodRadioEligibleTrackIDs: Set<String> = []
     private var moodRadioSeedID: String?
+    private var moodRadioRequiresAnalysis = false
     private var moodRadioLastRefill: (currentID: String, count: Int)?
     private var listeningRevision = 0
     private var subscribers: [UUID: AsyncStream<PlaybackSnapshot>.Continuation] = [:]
@@ -327,6 +328,7 @@ actor PlaybackService {
         let selected = IosMoodRadio.shared.selectTrackIds(seedId: seedID, tracks: moodRadioTracks, excludedIds: [])
         guard !selected.isEmpty else { return }
         moodRadioSeedID = seedID
+        moodRadioRequiresAnalysis = true
         moodRadioLastRefill = nil
         let trackIDs = [seedID] + selected
         if queue.snapshot().currentTrackId == seedID {
@@ -339,6 +341,44 @@ actor PlaybackService {
         publishQueue()
     }
 
+    func startSimilarRadio(seedID: String) async {
+        if moodRadioEligibleTrackIDs.contains(seedID) {
+            let acoustic = IosMoodRadio.shared.selectTrackIds(seedId: seedID, tracks: moodRadioTracks, excludedIds: [])
+            if !acoustic.isEmpty {
+                await startMoodRadio(seedID: seedID)
+                return
+            }
+        }
+        let selected = (try? library.recommendedTrackIDs(
+            seedID: seedID,
+            excludedIDs: [],
+            limit: Int(MoodRadioKt.MoodRadioBatchSize)
+        )) ?? []
+        guard !selected.isEmpty else { return }
+        moodRadioSeedID = seedID
+        moodRadioRequiresAnalysis = false
+        moodRadioLastRefill = nil
+        let trackIDs = [seedID] + selected
+        if queue.snapshot().currentTrackId == seedID {
+            _ = queue.replaceKeepingCurrent(trackIds: trackIDs)
+            resyncPreload()
+        } else {
+            let request = PlaybackRequest(trackIds: trackIDs, startIndex: 0)
+            await handle(queue.play(request: request), ending: .skipped)
+        }
+        publishQueue()
+    }
+
+    func toggleCurrentTrackRadio() async {
+        if moodRadioSeedID != nil {
+            stopMoodRadio()
+            publishQueue()
+            return
+        }
+        guard let currentID = state.item?.trackID ?? queue.snapshot().currentTrackId else { return }
+        await startSimilarRadio(seedID: currentID)
+    }
+
     private func reloadMoodRadioTracks() {
         do {
             moodRadioTracks = try library.moodRadioTracks()
@@ -348,7 +388,9 @@ actor PlaybackService {
         }
         moodRadioEligibleTrackIDs = Set(moodRadioTracks.map(\.id))
         moodRadioLastRefill = nil
-        if let seedID = moodRadioSeedID, !moodRadioEligibleTrackIDs.contains(seedID) { stopMoodRadio() }
+        if moodRadioRequiresAnalysis, let seedID = moodRadioSeedID, !moodRadioEligibleTrackIDs.contains(seedID) {
+            stopMoodRadio()
+        }
     }
 
     private func refillMoodRadioIfNeeded() {
@@ -359,7 +401,24 @@ actor PlaybackService {
               trackIDs.count - Int(snapshot.currentIndex) - 1 < Int(MoodRadioKt.MoodRadioRefillThreshold),
               moodRadioLastRefill?.currentID != currentID || moodRadioLastRefill?.count != trackIDs.count else { return }
         moodRadioLastRefill = (currentID, trackIDs.count)
-        let selected = IosMoodRadio.shared.selectTrackIds(seedId: seedID, tracks: moodRadioTracks, excludedIds: Set(trackIDs))
+
+        let selected: [String]
+        if moodRadioRequiresAnalysis {
+            selected = IosMoodRadio.shared.selectTrackIds(seedId: seedID, tracks: moodRadioTracks, excludedIds: Set(trackIDs))
+        } else {
+            let acoustic = moodRadioEligibleTrackIDs.contains(seedID)
+                ? IosMoodRadio.shared.selectTrackIds(seedId: seedID, tracks: moodRadioTracks, excludedIds: Set(trackIDs))
+                : []
+            if !acoustic.isEmpty {
+                selected = acoustic
+            } else {
+                selected = (try? library.recommendedTrackIDs(
+                    seedID: seedID,
+                    excludedIDs: Set(trackIDs),
+                    limit: Int(MoodRadioKt.MoodRadioBatchSize)
+                )) ?? []
+            }
+        }
         guard !selected.isEmpty else { return }
         _ = queue.append(trackIds: selected)
         preloadNext()
@@ -367,7 +426,24 @@ actor PlaybackService {
 
     private func stopMoodRadio() {
         moodRadioSeedID = nil
+        moodRadioRequiresAnalysis = false
         moodRadioLastRefill = nil
+    }
+
+    private func extendQueueWithRecommendationsIfEnabled(seedID: String?) -> Bool {
+        guard settings.autoPlaySimilar,
+              queue.snapshot().repeatMode == .off,
+              let resolvedSeed = moodRadioSeedID ?? seedID else { return false }
+        let excluded = Set(queue.snapshot().activeTrackIds)
+        guard let recommended = try? library.recommendedTrackIDs(seedID: resolvedSeed, excludedIDs: excluded, limit: 10),
+              !recommended.isEmpty else { return false }
+        if moodRadioSeedID == nil {
+            moodRadioSeedID = resolvedSeed
+            moodRadioRequiresAnalysis = false
+            moodRadioLastRefill = nil
+        }
+        _ = queue.append(trackIds: recommended)
+        return true
     }
 
     // MARK: Transport commands
@@ -428,7 +504,12 @@ actor PlaybackService {
 
     @discardableResult
     func next() async -> String? {
-        await handle(queue.next(), ending: .skipped, preserveState: true)
+        var transition = queue.next()
+        if transition is QueueTransitionStopAtCurrent,
+           extendQueueWithRecommendationsIfEnabled(seedID: state.item?.trackID ?? queue.snapshot().currentTrackId) {
+            transition = queue.next()
+        }
+        await handle(transition, ending: .skipped, preserveState: true)
         publishQueue()
         return state.item?.trackID
     }
@@ -682,7 +763,17 @@ actor PlaybackService {
         guard ProcessInfo.processInfo.systemUptime - lastHardLoad > 0.3 else { return }
         let transition = queue.next()
         guard let play = transition as? QueueTransitionPlay else {
-            if transition is QueueTransitionStopAtCurrent { stopAtCurrent(reason: .completed) } else { stopPlayback() }
+            if transition is QueueTransitionStopAtCurrent {
+                if extendQueueWithRecommendationsIfEnabled(seedID: state.item?.trackID),
+                   let autoPlay = queue.next() as? QueueTransitionPlay {
+                    await handle(autoPlay, ending: .completed)
+                    publishQueue()
+                    return
+                }
+                stopAtCurrent(reason: .completed)
+            } else {
+                stopPlayback()
+            }
             publishQueue()
             return
         }

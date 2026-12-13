@@ -137,6 +137,13 @@ enum SQLiteValue: Equatable {
         }
     }
     var int: Int? { int64.map(Int.init) }
+    var double: Double? {
+        switch self {
+        case .real(let value): value
+        case .integer(let value): Double(value)
+        default: nil
+        }
+    }
 }
 
 extension SQLiteValue: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral {
@@ -146,6 +153,7 @@ extension SQLiteValue: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral {
     init(_ value: Int) { self = .integer(Int64(value)) }
     init(_ value: Int32) { self = .integer(Int64(value)) }
     init(_ value: Int64) { self = .integer(value) }
+    init(_ value: Double?) { self = value.map(SQLiteValue.real) ?? .null }
     init(_ value: Bool) { self = .integer(value ? 1 : 0) }
 }
 

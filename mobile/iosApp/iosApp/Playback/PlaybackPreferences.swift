@@ -81,6 +81,7 @@ struct PlaybackSettings: Equatable, Sendable {
     var normalizationMode = NormalizationModeOption.track
     var normalizationTargetLufs = -14.0
     var normalizationPreventClip = true
+    var autoPlaySimilar = false
 }
 
 /// Persistent playback options, kept apart from the resumable queue session.
@@ -107,6 +108,7 @@ final class PlaybackPreferences {
     var normalizationMode: NormalizationModeOption { didSet { save() } }
     var normalizationTargetLufs: Double { didSet { save() } }
     var normalizationPreventClip: Bool { didSet { save() } }
+    var autoPlaySimilar: Bool { didSet { save() } }
 
     @ObservationIgnored var onChange: ((PlaybackSettings) -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
@@ -138,6 +140,7 @@ final class PlaybackPreferences {
         let target = defaults.object(forKey: Key.normalizationTarget.rawValue) as? Double ?? -14
         normalizationTargetLufs = min(max(target, -30), -5)
         normalizationPreventClip = bool(.normalizationPreventClip, true)
+        autoPlaySimilar = bool(.autoPlaySimilar, true)
         loading = false
     }
 
@@ -180,7 +183,8 @@ final class PlaybackPreferences {
             normalizationEnabled: normalizationEnabled,
             normalizationMode: normalizationMode,
             normalizationTargetLufs: normalizationTargetLufs,
-            normalizationPreventClip: normalizationPreventClip)
+            normalizationPreventClip: normalizationPreventClip,
+            autoPlaySimilar: autoPlaySimilar)
     }
 
     /// Loudness normalization needs analysis from the desktop; without any it turns itself off.
@@ -205,6 +209,7 @@ final class PlaybackPreferences {
         defaults.set(normalizationMode.rawValue, forKey: Key.normalizationMode.rawValue)
         defaults.set(normalizationTargetLufs, forKey: Key.normalizationTarget.rawValue)
         defaults.set(normalizationPreventClip, forKey: Key.normalizationPreventClip.rawValue)
+        defaults.set(autoPlaySimilar, forKey: Key.autoPlaySimilar.rawValue)
         onChange?(settings)
     }
 
@@ -224,5 +229,6 @@ final class PlaybackPreferences {
         case normalizationMode = "playback.normalization_mode"
         case normalizationTarget = "playback.normalization_target_lufs"
         case normalizationPreventClip = "playback.normalization_prevent_clip"
+        case autoPlaySimilar = "playback.auto_play_similar"
     }
 }

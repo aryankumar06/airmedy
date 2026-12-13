@@ -80,8 +80,10 @@ protocol PlaybackLibrary: Sendable {
     /// Loudness of every analyzed track on `albumID` in the active snapshot.
     func albumLoudness(albumID: String) throws -> [PlaybackItem.Loudness]
     func hasLoudnessAnalysis() throws -> Bool
-    /// Downloaded tracks with complete features in the analysis-enabled active snapshot.
+    /// Downloaded tracks with complete features in the analysis-enabled active snapshot or analyzed local library.
     func moodRadioTracks() throws -> [MoodRadioTrack]
+    /// Hybrid recommendations (audio analysis + artist/genre/favorite affinity) excluding `excludedIDs`.
+    func recommendedTrackIDs(seedID: String, excludedIDs: Set<String>, limit: Int) throws -> [String]
     func recordListening(_ write: any ListeningWrite) throws
     /// Closes attempts left open by a previous process as stopped, then drops
     /// raw history older than `before`.
@@ -92,10 +94,12 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
     private static let trackColumns = """
         SELECT t.trackId, t.title, t.artists, t.album, t.albumId, t.trackNumber, t.rawJson,
             t.isLocal, t.sourceId, t.relativePath, t.audioPath, t.artworkPath,
-            analysis.rawJson AS analysisJson
+            analysis.rawJson AS analysisJson,
+            la.loudnessLufs AS localLoudnessLufs, la.truePeak AS localTruePeak
         FROM active_library_tracks t
         LEFT JOIN sync_documents analysis ON t.isLocal = 0 AND analysis.planId = t.planId AND analysis.kind = 'analysis'
             AND analysis.documentKey = t.trackId
+        LEFT JOIN local_analysis la ON t.isLocal = 1 AND la.trackId = t.trackId
         """
 
     private func resolveAudioURL(row: SQLiteDatabase.Row) -> URL? {
@@ -134,7 +138,7 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
             audioURL: audioURL,
             artworkURL: cachedPath(row["artworkPath"]?.string).map { filesDirectory.appendingPathComponent($0) },
             durationHint: playbackDouble(document?["duration"]) ?? 0,
-            loudness: loudness(row["analysisJson"]?.string),
+            loudness: loudness(row["analysisJson"]?.string) ?? localLoudness(row: row),
             audioQuality: quality?.tier == .lossy ? nil : quality)
     }
 
@@ -221,7 +225,7 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
     }
 
     func moodRadioTracks() throws -> [MoodRadioTrack] {
-        try database.query("""
+        var result: [MoodRadioTrack] = try database.query("""
             SELECT t.trackId, t.albumId, json_extract(t.rawJson, '$.artists[0].id') AS artistId,
                 audio.relativePath AS audioPath, d.rawJson AS analysisJson
             FROM sync_plans p
@@ -237,6 +241,166 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
                 return MoodRadioTrack(id: id, albumId: row["albumId"]?.string ?? "", primaryArtistId: row["artistId"]?.string ?? "",
                                       energy: energy, danceability: danceability, brightness: brightness, tempo: tempo)
             }
+
+        let localRows = try database.query("""
+            SELECT lt.trackId, lt.sourceId, lt.relativePath, lt.albumId, lt.artists,
+                json_extract(lt.rawJson, '$.artists[0].id') AS artistId,
+                la.energy, la.danceability, la.brightness, la.tempo
+            FROM local_tracks lt
+            INNER JOIN local_analysis la ON la.trackId = lt.trackId
+            """)
+        for row in localRows {
+            guard let id = row["trackId"]?.string,
+                  let sourceID = row["sourceId"]?.string,
+                  let relativePath = row["relativePath"]?.string,
+                  let fileURL = localTrackURLResolver(sourceID, relativePath),
+                  FileManager.default.fileExists(atPath: fileURL.path),
+                  let energy = row["energy"]?.double, energy.isFinite,
+                  let danceability = row["danceability"]?.double, danceability.isFinite,
+                  let brightness = row["brightness"]?.double, brightness.isFinite,
+                  let tempo = row["tempo"]?.double, tempo.isFinite else { continue }
+            let rawArtist = (row["artistId"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let artistKey: String
+            if !rawArtist.isEmpty {
+                artistKey = rawArtist
+            } else {
+                let textArtist = (row["artists"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                artistKey = textArtist.caseInsensitiveCompare("Unknown artist") == .orderedSame ? "" : textArtist.lowercased()
+            }
+            result.append(MoodRadioTrack(
+                id: id,
+                albumId: row["albumId"]?.string ?? "",
+                primaryArtistId: artistKey,
+                energy: KotlinDouble(value: energy),
+                danceability: KotlinDouble(value: danceability),
+                brightness: KotlinDouble(value: brightness),
+                tempo: KotlinDouble(value: tempo)
+            ))
+        }
+        return result
+    }
+
+    func recommendedTrackIDs(seedID: String, excludedIDs: Set<String>, limit: Int) throws -> [String] {
+        guard limit > 0 else { return [] }
+        let moodTracks = try moodRadioTracks()
+        var picked: [String] = []
+        if moodTracks.contains(where: { $0.id == seedID }) {
+            let acoustic = IosMoodRadio.shared.selectTrackIds(seedId: seedID, tracks: moodTracks, excludedIds: excludedIDs)
+            picked.append(contentsOf: acoustic.prefix(limit))
+        }
+        guard picked.count < limit else { return picked }
+
+        let skip = excludedIDs.union([seedID]).union(picked)
+        let rows = try database.query("""
+            SELECT t.trackId, t.isLocal, t.sourceId, t.relativePath, t.audioPath,
+                t.artists, t.albumId, t.playCount, t.rawJson,
+                CASE WHEN fav.trackId IS NOT NULL THEN 1 ELSE 0 END AS isFavorite,
+                COALESCE(la.energy, json_extract(sd.rawJson, '$.energy')) AS energy,
+                COALESCE(la.danceability, json_extract(sd.rawJson, '$.danceability')) AS danceability,
+                COALESCE(la.brightness, json_extract(sd.rawJson, '$.brightness')) AS brightness,
+                COALESCE(la.tempo, json_extract(sd.rawJson, '$.tempo')) AS tempo
+            FROM active_library_tracks t
+            LEFT JOIN favorite_tracks fav ON fav.trackId = t.trackId
+            LEFT JOIN local_analysis la ON t.isLocal = 1 AND la.trackId = t.trackId
+            LEFT JOIN sync_plans sp ON t.isLocal = 0 AND sp.planId = t.planId AND sp.active = 1
+            LEFT JOIN sync_documents sd ON t.isLocal = 0 AND sd.planId = t.planId AND sd.kind = 'analysis'
+                AND sd.documentKey = t.trackId AND json_extract(sp.manifestJson, '$.library_analysis_enabled') = 1
+            """)
+
+        struct Candidate {
+            let id: String
+            let primaryArtist: String
+            let artistTokens: Set<String>
+            let genres: Set<String>
+            let albumID: String
+            let isFavorite: Bool
+            let playCount: Int
+            let mood: (energy: Double, danceability: Double, brightness: Double, tempo: Double)?
+        }
+
+        func parseCandidate(_ row: SQLiteDatabase.Row, requirePlayable: Bool) -> Candidate? {
+            guard let id = row["trackId"]?.string else { return nil }
+            if requirePlayable, resolveAudioURL(row: row) == nil { return nil }
+            let doc = playbackJSONObject(row["rawJson"]?.string)
+            let artistText = row["artists"]?.string ?? ""
+            let primary = Self.normalizedPrimaryArtist(artistText)
+            let tokens = Self.meaningfulTokens(artistText)
+            let genres = Self.genreSet(from: doc)
+            let albumID = row["albumId"]?.string ?? ""
+            let isFavorite = row["isFavorite"]?.int == 1
+            let playCount = row["playCount"]?.int ?? 0
+            let mood: (Double, Double, Double, Double)?
+            if let e = row["energy"]?.double ?? playbackDouble(row["energy"]?.string),
+               let d = row["danceability"]?.double ?? playbackDouble(row["danceability"]?.string),
+               let b = row["brightness"]?.double ?? playbackDouble(row["brightness"]?.string),
+               let t = row["tempo"]?.double ?? playbackDouble(row["tempo"]?.string),
+               e.isFinite, d.isFinite, b.isFinite, t.isFinite {
+                mood = (e, d, b, t)
+            } else {
+                mood = nil
+            }
+            return Candidate(
+                id: id, primaryArtist: primary, artistTokens: tokens, genres: genres,
+                albumID: albumID, isFavorite: isFavorite, playCount: playCount, mood: mood
+            )
+        }
+
+        let seedRow = rows.first { $0["trackId"]?.string == seedID }
+        let seed = seedRow.flatMap { parseCandidate($0, requirePlayable: false) }
+
+        var scored: [(score: Double, candidate: Candidate)] = []
+        for row in rows {
+            guard let candidate = parseCandidate(row, requirePlayable: true),
+                  !skip.contains(candidate.id) else { continue }
+            var score = 0.0
+            if let seed {
+                if !seed.primaryArtist.isEmpty, seed.primaryArtist == candidate.primaryArtist {
+                    score += 4.5
+                } else if !seed.artistTokens.isEmpty && !seed.artistTokens.isDisjoint(with: candidate.artistTokens) {
+                    score += 3.0
+                }
+                if !seed.genres.isEmpty && !seed.genres.isDisjoint(with: candidate.genres) {
+                    score += 2.5
+                }
+                if let sm = seed.mood, let cm = candidate.mood {
+                    let dist = sqrt(
+                        pow(sm.energy - cm.energy, 2)
+                        + pow(sm.danceability - cm.danceability, 2)
+                        + pow(sm.brightness - cm.brightness, 2)
+                        + pow((sm.tempo - cm.tempo) / 200.0, 2)
+                    )
+                    score += max(0.0, 2.5 * (1.0 - dist))
+                }
+                if !seed.albumID.isEmpty && seed.albumID == candidate.albumID {
+                    score -= 0.6
+                }
+            }
+            if candidate.isFavorite { score += 0.8 }
+            if candidate.playCount > 0 { score += min(0.5, Double(candidate.playCount) * 0.1) }
+            // Keep discovery fresh on replays without washing out strong acoustic/artist affinity.
+            score += Double.random(in: 0..<0.35)
+            scored.append((score, candidate))
+        }
+
+        scored.sort { $0.score > $1.score }
+        var pool = scored
+        var lastArtist = seed?.primaryArtist ?? ""
+        while picked.count < limit, !pool.isEmpty {
+            let windowCount = min(5, pool.count)
+            let topScore = pool[0].score
+            let chosenIndex = (0..<windowCount).first { index in
+                let item = pool[index]
+                guard topScore - item.score <= 1.2 else { return false }
+                let artist = item.candidate.primaryArtist
+                return artist.isEmpty || artist != lastArtist
+            } ?? 0
+            let chosen = pool.remove(at: chosenIndex).candidate
+            picked.append(chosen.id)
+            if !chosen.primaryArtist.isEmpty {
+                lastArtist = chosen.primaryArtist
+            }
+        }
+        return picked
     }
 
     /// Mirrors Android's listening writer: each raw record is inserted once and
@@ -339,6 +503,42 @@ extension IOSLibrarySyncStore: PlaybackLibrary {
         guard let object = playbackJSONObject(json),
               let lufs = playbackDouble(object["loudness_lufs"]), let peak = playbackDouble(object["true_peak"]) else { return nil }
         return PlaybackItem.Loudness(lufs: Float(lufs), truePeak: Float(peak))
+    }
+
+    private func localLoudness(row: SQLiteDatabase.Row) -> PlaybackItem.Loudness? {
+        guard let lufs = row["localLoudnessLufs"]?.double,
+              let peak = row["localTruePeak"]?.double,
+              lufs.isFinite, peak.isFinite else { return nil }
+        return PlaybackItem.Loudness(lufs: Float(lufs), truePeak: Float(peak))
+    }
+
+    private static func normalizedPrimaryArtist(_ artists: String) -> String {
+        let trimmed = artists.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.caseInsensitiveCompare("Unknown artist") != .orderedSame else { return "" }
+        let stripped = trimmed.replacingOccurrences(
+            of: #"\s+(?:ft|feat|featuring)\b\.?.*$"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        return (stripped.split(separator: ",", maxSplits: 1).first.map(String.init) ?? stripped)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private static func meaningfulTokens(_ artists: String) -> Set<String> {
+        let ignored: Set<String> = ["unknown", "artist", "ft", "feat", "featuring", "and", "vs"]
+        let parts = artists
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 && !ignored.contains($0) }
+        return Set(parts)
+    }
+
+    private static func genreSet(from document: [String: Any]?) -> Set<String> {
+        guard let genres = document?["genres"] as? [[String: Any]] else { return [] }
+        return Set(genres.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty })
     }
 }
 

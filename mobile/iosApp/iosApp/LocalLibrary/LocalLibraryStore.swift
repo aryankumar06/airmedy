@@ -51,6 +51,8 @@ extension IOSLibrarySyncStore {
         let orphanArtwork = try database.transaction { () -> [String] in
             let removedIDs = try database.query("SELECT trackId FROM local_tracks WHERE sourceId = ?", .text(sourceID))
                 .compactMap { $0["trackId"]?.string }
+            try database.execute("DELETE FROM local_analysis WHERE trackId IN (SELECT trackId FROM local_tracks WHERE sourceId = ?)",
+                                 .text(sourceID))
             try database.execute("DELETE FROM local_lyrics WHERE trackId IN (SELECT trackId FROM local_tracks WHERE sourceId = ?)",
                                  .text(sourceID))
             try database.execute("DELETE FROM local_tracks WHERE sourceId = ?", .text(sourceID))
@@ -179,6 +181,7 @@ extension IOSLibrarySyncStore {
                         .compactMap { $0["trackId"]?.string }
                     let toDelete = existing.filter { !retainedTrackIDs.contains($0) }
                     for trackID in toDelete {
+                        try database.execute("DELETE FROM local_analysis WHERE trackId = ?", .text(trackID))
                         try database.execute("DELETE FROM local_lyrics WHERE trackId = ?", .text(trackID))
                         try database.execute("DELETE FROM local_tracks WHERE trackId = ?", .text(trackID))
                         removed += 1
@@ -223,6 +226,7 @@ extension IOSLibrarySyncStore {
         let (removedCount, orphanArtwork) = try database.transaction { () -> (Int, [String]) in
             var removed = 0
             for trackID in trackIDs {
+                try database.execute("DELETE FROM local_analysis WHERE trackId = ?", .text(trackID))
                 try database.execute("DELETE FROM local_lyrics WHERE trackId = ?", .text(trackID))
                 try database.execute("DELETE FROM playlist_edits WHERE trackId = ?", .text(trackID))
                 let deleted = try database.query("DELETE FROM local_tracks WHERE trackId = ? RETURNING trackId", .text(trackID))
@@ -235,6 +239,93 @@ extension IOSLibrarySyncStore {
         }
         orphanArtwork.forEach(removeFile)
         return removedCount
+    }
+
+    func localTracksPendingAnalysis(version: Int, limit: Int = 20) throws -> [(trackID: String, sourceID: String, relativePath: String)] {
+        try database.query("""
+            SELECT lt.trackId, lt.sourceId, lt.relativePath
+            FROM local_tracks lt
+            LEFT JOIN local_analysis la ON la.trackId = lt.trackId
+            WHERE la.trackId IS NULL OR la.analysisVersion < ?
+            ORDER BY lt.syncOrder, lt.createdAt DESC
+            LIMIT ?
+            """, .integer(Int64(version)), .integer(Int64(max(1, limit)))).compactMap { row in
+            guard let trackID = row["trackId"]?.string,
+                  let sourceID = row["sourceId"]?.string,
+                  let relativePath = row["relativePath"]?.string else { return nil }
+            return (trackID, sourceID, relativePath)
+        }
+    }
+
+    @discardableResult
+    func saveLocalAnalysisBatch(
+        _ entries: [(trackID: String, result: LocalAudioAnalyzer.RawResult)],
+        version: Int
+    ) throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        return try database.transaction {
+            for entry in entries {
+                let r = entry.result
+                try database.execute("""
+                    INSERT INTO local_analysis(trackId, rms, spectralCentroid, spectralFlux, crest,
+                        onsetVariance, energy, danceability, brightness, tempo, loudnessLufs, truePeak, analysisVersion)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(trackId) DO UPDATE SET
+                        rms = excluded.rms,
+                        spectralCentroid = excluded.spectralCentroid,
+                        spectralFlux = excluded.spectralFlux,
+                        crest = excluded.crest,
+                        onsetVariance = excluded.onsetVariance,
+                        energy = excluded.energy,
+                        danceability = excluded.danceability,
+                        brightness = excluded.brightness,
+                        tempo = excluded.tempo,
+                        loudnessLufs = excluded.loudnessLufs,
+                        truePeak = excluded.truePeak,
+                        analysisVersion = excluded.analysisVersion
+                    """,
+                    .text(entry.trackID), .real(r.rms), .real(r.spectralCentroid), .real(r.spectralFlux),
+                    .real(r.crest), .real(r.onsetVariance), .real(r.energy), .real(r.danceability),
+                    .real(r.brightness), .real(r.tempo), SQLiteValue(r.loudnessLufs), SQLiteValue(r.truePeak),
+                    .integer(Int64(version)))
+            }
+
+            let allRows = try database.query("""
+                SELECT trackId, rms, spectralCentroid, spectralFlux, crest, onsetVariance,
+                    energy, danceability, brightness, tempo, loudnessLufs, truePeak
+                FROM local_analysis
+                WHERE analysisVersion = ?
+                """, .integer(Int64(version)))
+
+            var parsed: [(trackID: String, features: LocalAudioAnalyzer.RawResult)] = []
+            for row in allRows {
+                guard let id = row["trackId"]?.string,
+                      let rms = row["rms"]?.double,
+                      let centroid = row["spectralCentroid"]?.double,
+                      let flux = row["spectralFlux"]?.double,
+                      let crest = row["crest"]?.double,
+                      let onsetVariance = row["onsetVariance"]?.double,
+                      let energy = row["energy"]?.double,
+                      let danceability = row["danceability"]?.double,
+                      let brightness = row["brightness"]?.double,
+                      let tempo = row["tempo"]?.double else { continue }
+                let raw = LocalAudioAnalyzer.RawResult(
+                    rms: rms, spectralCentroid: centroid, spectralFlux: flux, crest: crest,
+                    onsetVariance: onsetVariance, tempo: tempo, energy: energy,
+                    danceability: danceability, brightness: brightness,
+                    loudnessLufs: row["loudnessLufs"]?.double, truePeak: row["truePeak"]?.double
+                )
+                parsed.append((id, raw))
+            }
+
+            let recomputed = LocalAudioAnalyzer.recomputeMoodScores(for: parsed)
+            for (trackID, scores) in recomputed {
+                try database.execute("""
+                    UPDATE local_analysis SET energy = ?, danceability = ?, brightness = ? WHERE trackId = ?
+                    """, .real(scores.energy), .real(scores.danceability), .real(scores.brightness), .text(trackID))
+            }
+            return entries.count
+        }
     }
 
     func localTrackTitleAndArtists(for trackID: String) throws -> (title: String, artists: String)? {
